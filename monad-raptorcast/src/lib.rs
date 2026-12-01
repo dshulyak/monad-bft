@@ -332,6 +332,11 @@ where
         };
         if let Some(updates) = this.peer_updates.as_ref() {
             let snapshot = updates.snapshot();
+            if let Some(transport) = this.direct_udp_transport.as_mut() {
+                transport.set_dedicated_identities(
+                    snapshot.validators().map(|(key, _)| NodeId::new(key)),
+                );
+            }
             let (keys, ips) = Self::validator_priority(snapshot);
             this.set_wireauth_validator_priority(keys, ips);
         }
@@ -383,6 +388,9 @@ where
     }
 
     fn update_direct_udp_validator_pools(&mut self) {
+        if self.peer_updates.is_some() {
+            return;
+        }
         let validators = [self.current_epoch, self.current_epoch + Epoch(1)]
             .into_iter()
             .filter_map(|epoch| self.epoch_validators.get(&epoch))
@@ -439,25 +447,45 @@ where
             let Poll::Ready(Some(update)) = updates.poll_next_unpin(cx) else {
                 break;
             };
+            let snapshot = updates.snapshot();
             match update {
                 PeerNotification::Changed(batch) => {
-                    priority_changed |= batch.changes.iter().any(|change| match change {
-                        PeerChange::Added { role, .. } | PeerChange::Removed { role, .. } => {
-                            role.is_validator()
-                        }
-                        PeerChange::NameRecordChanged {
-                            roles,
-                            previous,
-                            current,
-                            ..
-                        } => {
-                            roles.is_validator()
-                                && previous.as_ref().map(NameRecord::ip)
-                                    != current.as_ref().map(NameRecord::ip)
-                        }
-                    });
+                    let is_validator = |key| {
+                        snapshot
+                            .peers
+                            .get(&key)
+                            .is_some_and(|peer| peer.roles.is_validator())
+                    };
+                    let changed_validators =
+                        batch.changes.iter().filter_map(|change| match change {
+                            PeerChange::Added { key, role, .. }
+                            | PeerChange::Removed { key, role, .. }
+                                if role.is_validator() =>
+                            {
+                                Some(NodeId::new(*key))
+                            }
+                            _ => None,
+                        });
+                    priority_changed |= changed_validators.clone().next().is_some()
+                        || batch.changes.iter().any(|change| {
+                            matches!(change, PeerChange::NameRecordChanged { roles, previous, current, .. }
+                                if roles.is_validator() && previous.as_ref().map(NameRecord::ip) != current.as_ref().map(NameRecord::ip))
+                        });
+                    if let Some(transport) = self.direct_udp_transport.as_mut() {
+                        transport
+                            .update_dedicated_identities(changed_validators, &|id: &NodeId<_>| {
+                                is_validator(id.pubkey())
+                            });
+                    }
                 }
-                PeerNotification::Resynced => priority_changed = true,
+                PeerNotification::Resynced => {
+                    priority_changed = true;
+                    if let Some(transport) = self.direct_udp_transport.as_mut() {
+                        transport.set_dedicated_identities(
+                            snapshot.validators().map(|(key, _)| NodeId::new(key)),
+                        );
+                    }
+                }
             }
             if index + 1 == PEER_UPDATE_POLL_QUOTA {
                 cx.waker().wake_by_ref();

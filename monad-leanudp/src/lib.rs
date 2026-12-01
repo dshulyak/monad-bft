@@ -192,3 +192,14 @@ pub trait IdentityScore {
 
     fn score(&self, identity: &Self::Identity) -> FragmentPolicy;
 }
+
+/// Classifies identities when the set of dedicated reassembly pools changes.
+pub trait DedicatedIdentitySource<I> {
+    fn is_dedicated(&self, identity: &I) -> bool;
+}
+
+impl<I, F: Fn(&I) -> bool> DedicatedIdentitySource<I> for F {
+    fn is_dedicated(&self, identity: &I) -> bool {
+        self(identity)
+    }
+}

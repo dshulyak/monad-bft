@@ -26,6 +26,7 @@ use bytes::{Bytes, BytesMut};
 use monad_crypto::certificate_signature::PubKey;
 use monad_dataplane::{UdpSocketHandle, UnicastMsg};
 use monad_executor::{ExecutorMetrics, ExecutorMetricsChain, MetricDef};
+use monad_leanudp::DedicatedIdentitySource;
 use monad_peer_score::IdentityScore;
 use monad_types::{NodeId, UdpPriority};
 use thiserror::Error;
@@ -467,6 +468,14 @@ where
         identities: impl IntoIterator<Item = NodeId<AP::PublicKey>>,
     ) {
         self.framer.set_dedicated_identities(identities);
+    }
+
+    pub(crate) fn update_dedicated_identities(
+        &mut self,
+        identities: impl IntoIterator<Item = NodeId<AP::PublicKey>>,
+        source: &impl DedicatedIdentitySource<NodeId<AP::PublicKey>>,
+    ) {
+        self.framer.update_dedicated_identities(identities, source);
     }
 }
 
