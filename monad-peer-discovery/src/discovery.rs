@@ -450,7 +450,10 @@ impl<ST: CertificateSignatureRecoverable, C: governor::clock::Clock> PeerDiscove
         }
         PeerInfo {
             roles,
-            confirmed_ip: self.get_ip_by_id(id).map(IpAddr::V4),
+            name_record: self
+                .routing_info
+                .get(id)
+                .map(|record| record.name_record.clone()),
         }
     }
 
@@ -655,7 +658,7 @@ impl<ST: CertificateSignatureRecoverable, C: governor::clock::Clock> PeerDiscove
         let old_name_record = self.routing_info.insert(peer, name_record.clone());
         if old_name_record
             .as_ref()
-            .is_none_or(|record| record.name_record.ip() != name_record.name_record.ip())
+            .is_none_or(|record| record.name_record != name_record.name_record)
         {
             let info = self.peer_info(&peer);
             self.peers_table.set_peer(peer.pubkey(), info);

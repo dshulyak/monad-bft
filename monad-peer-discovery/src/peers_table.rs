@@ -16,17 +16,24 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
 };
 
 use futures::{Stream, ready};
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::{self, Receiver, Sender, WeakSender};
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::NameRecord;
+
 const PEER_UPDATE_CAPACITY: usize = 2048;
+
+/// Reads confirmed IP priority for current and next-epoch validators.
+pub trait PeerTableReader: Send + Sync {
+    fn is_prioritized_ip(&self, ip: IpAddr) -> bool;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerRole {
@@ -70,26 +77,38 @@ impl PeerRoles {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PeerInfo {
     pub roles: PeerRoles,
-    pub confirmed_ip: Option<IpAddr>,
+    pub name_record: Option<NameRecord>,
+}
+
+impl PeerInfo {
+    fn confirmed_ip(&self) -> Option<Ipv4Addr> {
+        self.name_record.as_ref().map(NameRecord::ip)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum PeerChange<K> {
-    RoleAdded {
+    /// A role was added. The record is the confirmed record after the update.
+    Added {
         key: K,
         role: PeerRole,
+        name_record: Option<NameRecord>,
     },
-    RoleRemoved {
+    /// A role was removed. The record is the confirmed record before the update.
+    Removed {
         key: K,
         role: PeerRole,
+        name_record: Option<NameRecord>,
     },
-    ConfirmedIpChanged {
+    /// A record was confirmed, changed, or pruned. Roles reflect the committed update.
+    NameRecordChanged {
         key: K,
-        previous: Option<IpAddr>,
-        current: Option<IpAddr>,
+        roles: PeerRoles,
+        previous: Option<NameRecord>,
+        current: Option<NameRecord>,
     },
 }
 
@@ -109,28 +128,28 @@ impl<K: Copy + Eq + Hash> PeerSnapshot<K> {
         self.peers.iter().filter_map(|(&key, info)| {
             info.roles
                 .is_validator()
-                .then_some((key, info.confirmed_ip))
+                .then_some((key, info.confirmed_ip().map(IpAddr::V4)))
         })
     }
 
     fn apply(&mut self, update: &PeerUpdate<K>) {
         for change in &update.changes {
-            let key = match *change {
-                PeerChange::RoleAdded { key, role } => {
-                    self.peers.entry(key).or_default().roles.insert(role);
+            let key = match change {
+                PeerChange::Added { key, role, .. } => {
+                    self.peers.entry(*key).or_default().roles.insert(*role);
                     key
                 }
-                PeerChange::RoleRemoved { key, role } => {
-                    self.peers.entry(key).or_default().roles.0 &= !role.bit();
+                PeerChange::Removed { key, role, .. } => {
+                    self.peers.entry(*key).or_default().roles.0 &= !role.bit();
                     key
                 }
-                PeerChange::ConfirmedIpChanged { key, current, .. } => {
-                    self.peers.entry(key).or_default().confirmed_ip = current;
+                PeerChange::NameRecordChanged { key, current, .. } => {
+                    self.peers.entry(*key).or_default().name_record = current.clone();
                     key
                 }
             };
-            if self.peers[&key] == PeerInfo::default() {
-                self.peers.remove(&key);
+            if self.peers[key] == PeerInfo::default() {
+                self.peers.remove(key);
             }
         }
         self.revision = update.revision;
@@ -139,15 +158,18 @@ impl<K: Copy + Eq + Hash> PeerSnapshot<K> {
 
 struct Entries<K> {
     snapshot: PeerSnapshot<K>,
-    by_ip: HashMap<IpAddr, HashSet<K>>,
+    by_ip: HashMap<Ipv4Addr, HashSet<K>>,
 }
 
 struct Shared<K> {
     entries: RwLock<Entries<K>>,
-    updates: broadcast::Sender<Arc<PeerUpdate<K>>>,
+    updates: WeakSender<Arc<PeerUpdate<K>>>,
 }
 
-pub(crate) struct PeersTable<K>(Arc<Shared<K>>);
+pub(crate) struct PeersTable<K> {
+    shared: Arc<Shared<K>>,
+    updates: Sender<Arc<PeerUpdate<K>>>,
+}
 
 #[derive(Clone)]
 pub struct PeersTableReader<K>(Arc<Shared<K>>);
@@ -155,22 +177,25 @@ pub struct PeersTableReader<K>(Arc<Shared<K>>);
 impl<K> Default for PeersTable<K> {
     fn default() -> Self {
         let (updates, _) = broadcast::channel(PEER_UPDATE_CAPACITY);
-        Self(Arc::new(Shared {
-            entries: RwLock::new(Entries {
-                snapshot: PeerSnapshot {
-                    revision: 0,
-                    peers: HashMap::new(),
-                },
-                by_ip: HashMap::new(),
+        Self {
+            shared: Arc::new(Shared {
+                entries: RwLock::new(Entries {
+                    snapshot: PeerSnapshot {
+                        revision: 0,
+                        peers: HashMap::new(),
+                    },
+                    by_ip: HashMap::new(),
+                }),
+                updates: updates.downgrade(),
             }),
             updates,
-        }))
+        }
     }
 }
 
 impl<K: Copy + Eq + Hash> PeersTable<K> {
     pub(crate) fn reader(&self) -> PeersTableReader<K> {
-        PeersTableReader(self.0.clone())
+        PeersTableReader(self.shared.clone())
     }
 
     pub(crate) fn set_peer(&mut self, key: K, info: PeerInfo) {
@@ -197,7 +222,7 @@ impl<K: Copy + Eq + Hash> PeersTable<K> {
 
     fn update(&mut self, apply: impl FnOnce(&mut Entries<K>, &mut Vec<PeerChange<K>>)) {
         let update = {
-            let mut entries = self.0.entries.write().unwrap();
+            let mut entries = self.shared.entries.write().unwrap();
             let mut changes = Vec::new();
             apply(&mut entries, &mut changes);
             if changes.is_empty() {
@@ -209,25 +234,36 @@ impl<K: Copy + Eq + Hash> PeersTable<K> {
                 changes,
             })
         };
-        let _ = self.0.updates.send(update);
+        let _ = self.updates.send(update);
     }
 }
 
 impl<K: Copy + Eq + Hash> Entries<K> {
     fn set_peer(&mut self, key: K, next: PeerInfo, changes: &mut Vec<PeerChange<K>>) {
-        let previous = self.snapshot.peers.get(&key).copied().unwrap_or_default();
-        if previous == next {
+        let empty = PeerInfo::default();
+        let previous = self.snapshot.peers.get(&key).unwrap_or(&empty);
+        if previous == &next {
             return;
         }
         for role in PeerRole::ALL {
             match (previous.roles.contains(role), next.roles.contains(role)) {
-                (false, true) => changes.push(PeerChange::RoleAdded { key, role }),
-                (true, false) => changes.push(PeerChange::RoleRemoved { key, role }),
+                (false, true) => changes.push(PeerChange::Added {
+                    key,
+                    role,
+                    name_record: next.name_record.clone(),
+                }),
+                (true, false) => changes.push(PeerChange::Removed {
+                    key,
+                    role,
+                    name_record: previous.name_record.clone(),
+                }),
                 _ => {}
             }
         }
-        if previous.confirmed_ip != next.confirmed_ip {
-            if let Some(ip) = previous.confirmed_ip {
+        let previous_ip = previous.confirmed_ip();
+        let next_ip = next.confirmed_ip();
+        if previous_ip != next_ip {
+            if let Some(ip) = previous_ip {
                 let peers = self
                     .by_ip
                     .get_mut(&ip)
@@ -237,16 +273,19 @@ impl<K: Copy + Eq + Hash> Entries<K> {
                     self.by_ip.remove(&ip);
                 }
             }
-            if let Some(ip) = next.confirmed_ip {
+            if let Some(ip) = next_ip {
                 self.by_ip.entry(ip).or_default().insert(key);
             }
-            changes.push(PeerChange::ConfirmedIpChanged {
+        }
+        if previous.name_record != next.name_record {
+            changes.push(PeerChange::NameRecordChanged {
                 key,
-                previous: previous.confirmed_ip,
-                current: next.confirmed_ip,
+                roles: next.roles,
+                previous: previous.name_record.clone(),
+                current: next.name_record.clone(),
             });
         }
-        if next == PeerInfo::default() {
+        if next == empty {
             self.snapshot.peers.remove(&key);
         } else {
             self.snapshot.peers.insert(key, next);
@@ -263,15 +302,22 @@ impl<K: Copy + Eq + Hash> PeersTableReader<K> {
             .snapshot
             .peers
             .get(key)
-            .copied()
+            .cloned()
     }
 
     pub fn has_role_at_ip(&self, ip: IpAddr, role: PeerRole) -> bool {
+        self.has_matching_roles_at_ip(ip, |roles| roles.contains(role))
+    }
+
+    fn has_matching_roles_at_ip(&self, ip: IpAddr, matches: impl Fn(PeerRoles) -> bool) -> bool {
+        let IpAddr::V4(ip) = ip else {
+            return false;
+        };
         let entries = self.0.entries.read().unwrap();
         entries.by_ip.get(&ip).is_some_and(|peers| {
             peers
                 .iter()
-                .any(|key| entries.snapshot.peers[key].roles.contains(role))
+                .any(|key| matches(entries.snapshot.peers[key].roles))
         })
     }
 
@@ -285,9 +331,17 @@ impl<K: Copy + Eq + Hash> PeersTableReader<K> {
 
     /// Subscribe before reading the initial snapshot so concurrent updates can be
     /// reconciled by revision.
-    pub fn subscribe(&self) -> (PeerSnapshot<K>, broadcast::Receiver<Arc<PeerUpdate<K>>>) {
-        let updates = self.0.updates.subscribe();
+    pub fn subscribe(&self) -> (PeerSnapshot<K>, Receiver<Arc<PeerUpdate<K>>>) {
+        let updates = self.subscribe_updates();
         (self.snapshot(), updates)
+    }
+
+    /// Subscribes to newly published peer updates.
+    pub fn subscribe_updates(&self) -> Receiver<Arc<PeerUpdate<K>>> {
+        self.0
+            .updates
+            .upgrade()
+            .map_or_else(|| broadcast::channel(1).1, |updates| updates.subscribe())
     }
 
     pub fn watch(&self) -> PeersWatcher<K>
@@ -300,6 +354,12 @@ impl<K: Copy + Eq + Hash> PeersTableReader<K> {
             updates: BroadcastStream::new(updates),
             snapshot,
         }
+    }
+}
+
+impl<K: Copy + Eq + Hash + Send + Sync> PeerTableReader for PeersTableReader<K> {
+    fn is_prioritized_ip(&self, ip: IpAddr) -> bool {
+        self.has_matching_roles_at_ip(ip, PeerRoles::is_validator)
     }
 }
 
@@ -345,5 +405,134 @@ impl<K: Copy + Eq + Hash + Send + Sync + Unpin + 'static> Stream for PeersWatche
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv4Addr},
+    };
+
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use super::{PeerChange, PeerInfo, PeerRole, PeerRoles, PeerTableReader, PeersTable};
+    use crate::NameRecord;
+
+    #[test]
+    fn peer_updates_include_name_records() {
+        let mut table = PeersTable::default();
+        let reader = table.reader();
+        let (mut snapshot, mut updates) = reader.subscribe();
+        let ip = Ipv4Addr::LOCALHOST;
+        let first = NameRecord::new(ip, 8000, None, 8001, 0, 0);
+        let second = NameRecord::new(ip, 8002, None, 8001, 0, 1);
+        let mut roles = PeerRoles::default();
+        roles.insert(PeerRole::Validator);
+        table.set_peer(
+            1,
+            PeerInfo {
+                roles,
+                name_record: None,
+            },
+        );
+        let update = updates.try_recv().unwrap();
+        assert_eq!(
+            update.changes,
+            [PeerChange::Added {
+                key: 1,
+                role: PeerRole::Validator,
+                name_record: None,
+            }]
+        );
+        snapshot.apply(&update);
+
+        for (previous, current) in [(None, &first), (Some(first.clone()), &second)] {
+            table.set_peer(
+                1,
+                PeerInfo {
+                    roles,
+                    name_record: Some(current.clone()),
+                },
+            );
+            let update = updates.try_recv().unwrap();
+            assert_eq!(
+                update.changes,
+                [PeerChange::NameRecordChanged {
+                    key: 1,
+                    roles,
+                    previous,
+                    current: Some(current.clone()),
+                }]
+            );
+            snapshot.apply(&update);
+            assert_eq!(snapshot.peers, reader.snapshot().peers);
+            assert!(reader.is_prioritized_ip(IpAddr::V4(ip)));
+        }
+
+        table.set_peer(1, PeerInfo::default());
+        let update = updates.try_recv().unwrap();
+        assert_eq!(
+            update.changes,
+            [
+                PeerChange::Removed {
+                    key: 1,
+                    role: PeerRole::Validator,
+                    name_record: Some(second.clone()),
+                },
+                PeerChange::NameRecordChanged {
+                    key: 1,
+                    roles: PeerRoles::default(),
+                    previous: Some(second),
+                    current: None,
+                },
+            ]
+        );
+        snapshot.apply(&update);
+        assert!(snapshot.peers.is_empty());
+        assert!(!reader.is_prioritized_ip(IpAddr::V4(ip)));
+        drop(table);
+        assert!(matches!(updates.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn validator_handoff_at_the_same_ip_preserves_priority() {
+        let mut table = PeersTable::default();
+        let reader = table.reader();
+        let mut updates = reader.subscribe_updates();
+        let ip = Ipv4Addr::LOCALHOST;
+        let record = NameRecord::new(ip, 8000, None, 8001, 0, 0);
+        let mut roles = PeerRoles::default();
+        roles.insert(PeerRole::Validator);
+        let validator = PeerInfo {
+            roles,
+            name_record: Some(record.clone()),
+        };
+        table.set_peer(1, validator.clone());
+        updates.try_recv().unwrap();
+
+        let mut next_roles = PeerRoles::default();
+        next_roles.insert(PeerRole::NextValidator);
+        let next_validator = PeerInfo {
+            roles: next_roles,
+            ..validator.clone()
+        };
+        table.replace(HashMap::from([(2, next_validator)]));
+        let update = updates.try_recv().unwrap();
+        assert!(update.changes.contains(&PeerChange::Removed {
+            key: 1,
+            role: PeerRole::Validator,
+            name_record: Some(record.clone()),
+        }));
+        assert!(update.changes.contains(&PeerChange::Added {
+            key: 2,
+            role: PeerRole::NextValidator,
+            name_record: Some(record),
+        }));
+        assert!(reader.is_prioritized_ip(IpAddr::V4(ip)));
+
+        table.set_peer(2, validator);
+        assert!(reader.is_prioritized_ip(IpAddr::V4(ip)));
     }
 }

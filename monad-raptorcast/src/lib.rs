@@ -439,16 +439,22 @@ where
             let Poll::Ready(Some(update)) = updates.poll_next_unpin(cx) else {
                 break;
             };
-            let snapshot = updates.snapshot();
             match update {
                 PeerNotification::Changed(batch) => {
-                    priority_changed |= batch.changes.iter().any(|change| match *change {
-                        PeerChange::RoleAdded { role, .. }
-                        | PeerChange::RoleRemoved { role, .. } => role.is_validator(),
-                        PeerChange::ConfirmedIpChanged { key, .. } => snapshot
-                            .peers
-                            .get(&key)
-                            .is_some_and(|peer| peer.roles.is_validator()),
+                    priority_changed |= batch.changes.iter().any(|change| match change {
+                        PeerChange::Added { role, .. } | PeerChange::Removed { role, .. } => {
+                            role.is_validator()
+                        }
+                        PeerChange::NameRecordChanged {
+                            roles,
+                            previous,
+                            current,
+                            ..
+                        } => {
+                            roles.is_validator()
+                                && previous.as_ref().map(NameRecord::ip)
+                                    != current.as_ref().map(NameRecord::ip)
+                        }
                     });
                 }
                 PeerNotification::Resynced => priority_changed = true,
