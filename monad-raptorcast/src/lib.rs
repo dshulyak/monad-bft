@@ -51,6 +51,7 @@ use monad_peer_discovery::{
     driver::{PeerDiscoveryDriver, PeerDiscoveryEmit},
     message::PeerDiscoveryMessage,
     mock::{NopDiscovery, NopDiscoveryBuilder},
+    peers_table::{PeerChange, PeerNotification, PeerSnapshot, PeersWatcher},
     MonadNameRecord, NameRecord, PeerDiscoveryAlgo, PeerDiscoveryEvent,
 };
 use monad_peer_score::IdentityScore;
@@ -134,6 +135,7 @@ where
 
     dedicated_full_nodes: Vec<NodeId<CertificateSignaturePubKey<ST>>>,
     peer_discovery_driver: Arc<Mutex<PeerDiscoveryDriver<PD>>>,
+    peer_updates: Option<PeersWatcher<CertificateSignaturePubKey<ST>>>,
 
     current_epoch: Epoch,
 
@@ -274,7 +276,13 @@ where
         let secondary_message_builder = OwnedMessageBuilder::new(config.shared_key.clone())
             .segment_size(segment_size)
             .redundancy(secondary_redundancy);
-        let peer_discovery_metrics = peer_discovery_driver.lock().unwrap().metrics().clone();
+        let (peer_discovery_metrics, peer_updates) = {
+            let driver = peer_discovery_driver.lock().unwrap();
+            (
+                driver.metrics().clone(),
+                driver.peers_table().map(|table| table.watch()),
+            )
+        };
 
         let udp_state = udp::UdpState::new(
             self_id,
@@ -282,7 +290,7 @@ where
             config.sig_verification_rate_limit,
         );
 
-        Self {
+        let mut this = Self {
             self_id,
             is_dynamic_fullnode,
             epoch_validators: Default::default(),
@@ -292,6 +300,7 @@ where
 
             dedicated_full_nodes: config.primary_instance.fullnode_dedicated.clone(),
             peer_discovery_driver,
+            peer_updates,
 
             signing_key: config.shared_key,
             message_builder,
@@ -320,7 +329,13 @@ where
             metrics: init_router_executor_metrics(),
             peer_discovery_metrics,
             _phantom: PhantomData,
+        };
+        if let Some(updates) = this.peer_updates.as_ref() {
+            let snapshot = updates.snapshot();
+            let (keys, ips) = Self::validator_priority(snapshot);
+            this.set_wireauth_validator_priority(keys, ips);
         }
+        this
     }
 
     /// Initializes the channels needed between primary and secondary raptorcast
@@ -379,6 +394,10 @@ where
     }
 
     fn update_wireauth_validator_priority(&mut self) {
+        // Discovery implementations with a table publish to the subscription.
+        if self.peer_updates.is_some() {
+            return;
+        }
         let driver = self.peer_discovery_driver.lock().unwrap();
         let mut keys = HashSet::new();
         let mut ips = HashSet::new();
@@ -396,7 +415,59 @@ where
             }
         }
         drop(driver);
+        self.set_wireauth_validator_priority(keys, ips);
+    }
 
+    fn validator_priority(
+        snapshot: &PeerSnapshot<CertificateSignaturePubKey<ST>>,
+    ) -> (HashSet<CertificateSignaturePubKey<ST>>, HashSet<IpAddr>) {
+        let mut keys = HashSet::new();
+        let mut ips = HashSet::new();
+        for (key, ip) in snapshot.validators() {
+            keys.insert(key);
+            ips.extend(ip);
+        }
+        (keys, ips)
+    }
+
+    fn poll_peer_updates(&mut self, cx: &mut Context<'_>) {
+        let Some(updates) = self.peer_updates.as_mut() else {
+            return;
+        };
+        let mut priority_changed = false;
+        for index in 0..PEER_UPDATE_POLL_QUOTA {
+            let Poll::Ready(Some(update)) = updates.poll_next_unpin(cx) else {
+                break;
+            };
+            let snapshot = updates.snapshot();
+            match update {
+                PeerNotification::Changed(batch) => {
+                    priority_changed |= batch.changes.iter().any(|change| match *change {
+                        PeerChange::RoleAdded { role, .. }
+                        | PeerChange::RoleRemoved { role, .. } => role.is_validator(),
+                        PeerChange::ConfirmedIpChanged { key, .. } => snapshot
+                            .peers
+                            .get(&key)
+                            .is_some_and(|peer| peer.roles.is_validator()),
+                    });
+                }
+                PeerNotification::Resynced => priority_changed = true,
+            }
+            if index + 1 == PEER_UPDATE_POLL_QUOTA {
+                cx.waker().wake_by_ref();
+            }
+        }
+        if priority_changed {
+            let (keys, ips) = Self::validator_priority(updates.snapshot());
+            self.set_wireauth_validator_priority(keys, ips);
+        }
+    }
+
+    fn set_wireauth_validator_priority(
+        &mut self,
+        keys: HashSet<CertificateSignaturePubKey<ST>>,
+        ips: HashSet<IpAddr>,
+    ) {
         if let Some(transport) = self.direct_udp_transport.as_mut() {
             transport.set_validator_priority(keys.clone(), ips.clone());
         }
@@ -1266,6 +1337,7 @@ fn iter_ips<'a, ST: CertificateSignatureRecoverable, PD: PeerDiscoveryAlgo<Signa
 const RAPTORCAST_POLL_QUOTA: usize = 256;
 const DIRECT_UDP_POLL_QUOTA: usize = 64;
 const TCP_POLL_QUOTA: usize = 16;
+const PEER_UPDATE_POLL_QUOTA: usize = 64;
 
 impl<ST, M, OM, E, PD, AP, DS> Stream for RaptorCast<ST, M, OM, E, PD, AP, DS>
 where
@@ -1284,6 +1356,7 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         trace!("polling raptorcast");
         let this = self.deref_mut();
+        this.poll_peer_updates(cx);
 
         if let Some(waker) = this.waker.as_mut() {
             waker.clone_from(cx.waker());
@@ -1372,9 +1445,14 @@ where
                                 peer_disc_message
                             );
                             let mut driver = this.peer_discovery_driver.lock().unwrap();
-                            let previous_ip = driver.get_ip(&from);
+                            let previous_ip = if this.peer_updates.is_none() {
+                                driver.get_ip(&from)
+                            } else {
+                                None
+                            };
                             driver.update(peer_disc_message.event_with_source(from, src_addr));
-                            let ip_changed = driver.get_ip(&from) != previous_ip;
+                            let ip_changed =
+                                this.peer_updates.is_none() && driver.get_ip(&from) != previous_ip;
                             drop(driver);
 
                             if ip_changed
