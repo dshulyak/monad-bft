@@ -33,19 +33,18 @@ the filter operates using two global handshake rate limits plus transport and pe
 | new handshake initiation and pending accepted sessions >= `max_pending_accepted_sessions` | drop request |
 | otherwise | accept request |
 
-defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
+defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_sessions_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
 
-the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
+the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts established transport sessions when a handshake becomes established. Each current, previous, or opposite-direction transport occupies one slot, and a slot is released when its transport is removed.
 
-Allowing an existing identity through at capacity does not admit another peer. The
-session table is keyed by public key across all sockets and retains only the current
+The session table is keyed by public key across all sockets and retains only the current
 and previous transport for each role (initiator and responder). Promoting a third
 session in one role evicts that role's oldest session immediately; this bound does
-not depend on timeout cleanup. Repeated handshakes or UDP port changes therefore
-cannot grow one key beyond four established sessions. With eight peer identities
-per IP, the bound is 8 × 2 roles × 2 sessions = 32 established sessions. A ninth
-identity is rejected after authentication. Pending sessions remain subject to their
-separate accepted and initiated admission budgets.
+not depend on timeout cleanup. When an IP is at its cap, a new transport is admitted
+only if it replaces a transport from the same IP: the role's oldest transport, or else
+the same key's current transport in that role. A new identity, or an existing key
+opening its other role, is rejected after authentication. Pending sessions remain
+subject to their separate accepted and initiated admission budgets.
 
 The accepted budget applies to new incoming initiations; the initiated budget applies to explicit connect calls. Timer-driven retries and rekeys still bypass the initiated budget (see the TODO in `API::tick`).
 
@@ -191,7 +190,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `total_transport_sessions` | usize | 40000 | maximum established transport sessions; also drop handshakes at this threshold |
 | `max_pending_accepted_sessions` | usize | 20000 | max accepted handshakes waiting for the first authenticated packet |
 | `max_pending_initiated_sessions` | usize | 1000 | admission limit for initiated handshakes; retries and rekeys currently bypass it |
-| `max_established_peers_per_ip` | usize | 8 | limit distinct established peer public keys from a single ip |
+| `max_established_sessions_per_ip` | usize | 8 | limit established transport sessions from a single ip |
 | `psk` | [u8; 32] | zeros | optional pre-shared key mixed into handshake for additional auth |
 | `max_buffered_bytes_per_session` | usize | 2097152 | max bytes of buffered messages per initiated session (2 MiB) |
 | `gc_idle_timeout` | Duration | 120s | idle time without useful data before session is garbage collected (keepalives don't reset) |

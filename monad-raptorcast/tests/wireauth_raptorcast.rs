@@ -246,9 +246,9 @@ fn spawn_wireauth_validator(
 
     tokio::task::spawn_local(async move {
         let config = create_raptorcast_config(keypair.clone(), sig_verification_rate_limit);
-        // The ten simulated validators all use 127.0.0.1, so each needs nine peer slots.
+        // The ten simulated validators all use 127.0.0.1; each of the nine peers can hold four transports.
         let wireauth_config = monad_wireauth::Config {
-            max_established_peers_per_ip: NUM_NODES - 1,
+            max_established_sessions_per_ip: 4 * (NUM_NODES - 1),
             ..monad_wireauth::Config::default()
         };
         let authenticated = (

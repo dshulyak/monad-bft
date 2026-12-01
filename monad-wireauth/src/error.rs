@@ -75,8 +75,8 @@ pub enum Error {
     #[error("too many established transport sessions: limit is {limit}")]
     TooManyTransportSessions { limit: usize },
 
-    #[error("too many established peers for ip {ip}: limit is {limit}")]
-    TooManyEstablishedPeersForIp { ip: IpAddr, limit: usize },
+    #[error("too many established sessions for ip {ip}: limit is {limit}")]
+    TooManyEstablishedSessionsForIp { ip: IpAddr, limit: usize },
 
     #[error("buffer limit exceeded: {size} bytes exceeds limit of {limit} bytes")]
     BufferLimitExceeded { size: usize, limit: usize },

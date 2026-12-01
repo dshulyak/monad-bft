@@ -93,7 +93,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                 metric_names,
                 config.cookie_cache_capacity,
                 config.total_transport_sessions,
-                config.max_established_peers_per_ip,
+                config.max_established_sessions_per_ip,
             ),
             timers: BTreeSet::new(),
             packet_queue: VecDeque::new(),
@@ -421,7 +421,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                     .metrics
                     .gauge(self.metric_names.error_transport_session_limit)
                     .inc(),
-                Error::TooManyEstablishedPeersForIp { .. } => self
+                Error::TooManyEstablishedSessionsForIp { .. } => self
                     .metrics
                     .gauge(self.metric_names.error_established_peer_limit)
                     .inc(),

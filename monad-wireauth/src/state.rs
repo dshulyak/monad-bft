@@ -74,6 +74,14 @@ struct EstablishedSessions {
 }
 
 impl EstablishedSessions {
+    fn role(&self, is_initiator: bool) -> &RoleSessions {
+        if is_initiator {
+            &self.initiator
+        } else {
+            &self.responder
+        }
+    }
+
     fn get_latest(&self) -> Option<SessionIndex> {
         match (self.initiator.current, self.responder.current) {
             (Some((id0, ts0)), Some((id1, ts1))) => {
@@ -127,11 +135,10 @@ pub struct State<M = ()> {
     initiated_session_by_peer: HashMap<monad_secp::PubKey, SessionIndex>,
     accepted_sessions_by_peer: BTreeSet<(monad_secp::PubKey, SessionIndex)>,
     ip_session_counts: HashMap<IpAddr, usize>,
-    // Count transports per (IP, public key); only the last removal frees a peer allowance.
-    established_peers_by_ip: HashMap<IpAddr, HashMap<monad_secp::PubKey, usize>>,
+    established_sessions_by_ip: HashMap<IpAddr, usize>,
     total_sessions: usize,
     max_transport_sessions: usize,
-    max_established_peers_per_ip: usize,
+    max_established_sessions_per_ip: usize,
     metrics: ExecutorMetrics,
     metric_names: &'static MetricNames,
 }
@@ -149,7 +156,7 @@ impl<M> State<M> {
         metric_names: &'static MetricNames,
         cookie_cache_capacity: usize,
         max_transport_sessions: usize,
-        max_established_peers_per_ip: usize,
+        max_established_sessions_per_ip: usize,
     ) -> Self {
         Self {
             initiating_sessions: HashMap::new(),
@@ -166,10 +173,10 @@ impl<M> State<M> {
             initiated_session_by_peer: HashMap::new(),
             accepted_sessions_by_peer: BTreeSet::new(),
             ip_session_counts: HashMap::new(),
-            established_peers_by_ip: HashMap::new(),
+            established_sessions_by_ip: HashMap::new(),
             total_sessions: 0,
             max_transport_sessions,
-            max_established_peers_per_ip,
+            max_established_sessions_per_ip,
             metrics: init_state_executor_metrics(metric_names),
             metric_names,
         }
@@ -320,12 +327,7 @@ impl<M> State<M> {
                 limit: self.max_transport_sessions,
             });
         }
-        if !self.can_establish_peer(&remote_addr.ip(), remote_public_key) {
-            return Err(Error::TooManyEstablishedPeersForIp {
-                ip: remote_addr.ip(),
-                limit: self.max_established_peers_per_ip,
-            });
-        }
+        let replaced = self.replaced_at_ip_limit(remote_public_key, remote_addr, is_initiator)?;
 
         if is_initiator {
             self.metrics
@@ -383,6 +385,12 @@ impl<M> State<M> {
             .gauge(self.metric_names.state_sessions_by_socket)
             .set(self.last_established_session_by_socket.len() as u64);
 
+        if let Some(replaced_id) = replaced {
+            if !evicted_sessions.contains(&replaced_id) {
+                evicted_sessions.push(replaced_id);
+            }
+        }
+
         for evicted_session_id in evicted_sessions {
             if let Some(session) = self.transport_sessions.get(&evicted_session_id) {
                 let evicted_remote_public_key = session.remote_public_key;
@@ -396,10 +404,8 @@ impl<M> State<M> {
         }
 
         *self
-            .established_peers_by_ip
+            .established_sessions_by_ip
             .entry(remote_addr.ip())
-            .or_default()
-            .entry(*remote_public_key)
             .or_insert(0) += 1;
         self.transport_sessions.insert(session_id, transport);
         self.metrics
@@ -454,21 +460,15 @@ impl<M> State<M> {
             .set(self.allocated_indices.len() as u64);
 
         if let Some(transport) = transport {
-            let peers = self
-                .established_peers_by_ip
+            let count = self
+                .established_sessions_by_ip
                 .get_mut(&remote_addr.ip())
                 .expect("transport IP must be tracked");
-            let count = peers
-                .get_mut(remote_public_key)
-                .expect("transport peer must be tracked");
             *count = (*count)
                 .checked_sub(1)
-                .expect("established peer count underflow");
+                .expect("established session count underflow");
             if *count == 0 {
-                peers.remove(remote_public_key);
-            }
-            if peers.is_empty() {
-                self.established_peers_by_ip.remove(&remote_addr.ip());
+                self.established_sessions_by_ip.remove(&remote_addr.ip());
             }
 
             if let Some(sessions) = self
@@ -747,18 +747,53 @@ impl<M> State<M> {
         self.transport_sessions.len()
     }
 
-    fn can_establish_peer(&self, ip: &IpAddr, public_key: &monad_secp::PubKey) -> bool {
-        // Existing peers may rekey at capacity because:
-        // 1. Each public key has two roles: initiator and responder.
-        // 2. Each role retains only current and previous sessions.
-        // 3. On a third session, RoleSessions::push returns the oldest for
-        //    insert_transport to terminate, bounding each key to four sessions.
-        match self.established_peers_by_ip.get(ip) {
-            Some(peers) => {
-                peers.contains_key(public_key) || peers.len() < self.max_established_peers_per_ip
+    fn replaced_at_ip_limit(
+        &self,
+        public_key: &monad_secp::PubKey,
+        remote_addr: SocketAddr,
+        is_initiator: bool,
+    ) -> Result<Option<SessionIndex>> {
+        let ip = remote_addr.ip();
+        let key_role = self
+            .last_established_session_by_public_key
+            .get(public_key)
+            .map(|sessions| sessions.role(is_initiator));
+        let previous_by_socket = self
+            .last_established_session_by_socket
+            .get(&remote_addr)
+            .and_then(|sessions| sessions.role(is_initiator).previous);
+        let mut evicted: Vec<SessionIndex> = Vec::with_capacity(2);
+        for (id, _) in [key_role.and_then(|role| role.previous), previous_by_socket]
+            .into_iter()
+            .flatten()
+        {
+            if !evicted.contains(&id) {
+                evicted.push(id);
             }
-            None => self.max_established_peers_per_ip > 0,
         }
+        let at_ip = |id: &SessionIndex| {
+            self.transport_sessions
+                .get(id)
+                .is_some_and(|transport| transport.remote_addr.ip() == ip)
+        };
+        let established = self
+            .established_sessions_by_ip
+            .get(&ip)
+            .copied()
+            .unwrap_or(0);
+        let freed = evicted.iter().filter(|id| at_ip(id)).count();
+        if established.saturating_sub(freed) < self.max_established_sessions_per_ip {
+            return Ok(None);
+        }
+        key_role
+            .and_then(|role| role.current)
+            .map(|(id, _)| id)
+            .filter(|id| at_ip(id) && !evicted.contains(id))
+            .map(Some)
+            .ok_or(Error::TooManyEstablishedSessionsForIp {
+                ip,
+                limit: self.max_established_sessions_per_ip,
+            })
     }
 
     #[cfg(test)]

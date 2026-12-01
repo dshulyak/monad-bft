@@ -58,6 +58,12 @@ pub struct NodeNetworkConfig {
     #[serde(default = "default_tcp_rate_limit_burst")]
     pub tcp_rate_limit_burst: u32,
 
+    #[serde(default = "default_udp_sessions_limit")]
+    pub udp_sessions_limit: usize,
+
+    #[serde(default = "default_udp_per_ip_sessions_limit")]
+    pub udp_per_ip_sessions_limit: usize,
+
     #[serde(default = "default_signature_verifications_per_second")]
     pub signature_verifications_per_second: u32,
 
@@ -106,6 +112,14 @@ fn default_tcp_rate_limit_burst() -> u32 {
     200
 }
 
+fn default_udp_sessions_limit() -> usize {
+    40_000
+}
+
+fn default_udp_per_ip_sessions_limit() -> usize {
+    8
+}
+
 fn default_signature_verifications_per_second() -> u32 {
     4_000
 }
@@ -146,5 +160,20 @@ mod tests {
         let config = parse("max_mbps = 2000\npeer_max_mbps = 500\nudp_tx_workers = 8");
         assert_eq!((config.max_mbps, config.peer_max_mbps), (2_000, 500));
         assert_eq!(config.udp_tx_workers, 8);
+    }
+
+    #[test]
+    fn udp_session_limits_are_configurable() {
+        let config = parse("max_mbps = 2000");
+        assert_eq!(
+            (config.udp_sessions_limit, config.udp_per_ip_sessions_limit),
+            (40_000, 8)
+        );
+        let config =
+            parse("max_mbps = 2000\nudp_sessions_limit = 1000\nudp_per_ip_sessions_limit = 2");
+        assert_eq!(
+            (config.udp_sessions_limit, config.udp_per_ip_sessions_limit),
+            (1_000, 2)
+        );
     }
 }

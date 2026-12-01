@@ -376,7 +376,7 @@ macro_rules! define_metric_names {
             ),
             error_established_peer_limit: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".error.established_peer_limit"),
-                "authenticated promotions rejected at the established peer per-IP limit",
+                "authenticated promotions rejected at the established session per-IP limit",
             ),
             error_session_exhausted: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".error.session_exhausted"),

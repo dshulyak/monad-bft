@@ -1657,69 +1657,41 @@ impl LimitPeer {
 #[case(Some(4), false)]
 #[case(None, true)]
 #[case(None, false)]
-fn test_existing_peer_exception_bounds_established_sessions(
+fn test_established_session_limit_counts_transports_and_allows_rekeys(
     #[case] configured_limit: Option<usize>,
     #[case] victim_initiates: bool,
 ) {
     let mut config = Config::default();
     if let Some(limit) = configured_limit {
-        config.max_established_peers_per_ip = limit;
+        config.max_established_sessions_per_ip = limit;
     }
-    let limit = config.max_established_peers_per_ip;
+    let limit = config.max_established_sessions_per_ip;
     let mut victim = LimitPeer::new("10.0.0.1:9000", config);
     let mut peers: Vec<_> = (0..limit)
         .map(|i| LimitPeer::new(&format!("10.0.0.2:{}", 9000 + i), Config::default()))
         .collect();
-    let mut expected_transports = 0;
-    let mut oldest_packets = Vec::new();
-    // Repeated API handshakes in both roles, with source-port churn. Never tick:
-    // removal must happen on promotion, independently of timeout cleanup.
-    for round in 0..16 {
-        for (i, peer) in peers.iter_mut().enumerate() {
-            peer.addr
-                .set_port((9000 + round * limit + i).try_into().unwrap());
-            for local_initiator in [true, false] {
-                if local_initiator {
-                    victim.establish(peer).unwrap();
-                } else {
-                    peer.establish(&mut victim).unwrap();
-                }
-                if round < 2 {
-                    expected_transports += 1;
-                }
-                assert_eq!(
-                    victim.metric(DEFAULT_METRICS.state_transport_sessions),
-                    expected_transports
-                );
-                assert_eq!(
-                    victim.metric(DEFAULT_METRICS.state_allocated_indices),
-                    expected_transports
-                );
-                if round == 0 {
-                    // Save a packet for the first session in each role. It must
-                    // remain decryptable as the previous session, then be evicted.
-                    let packet =
-                        encrypt(&mut peer.api, &victim.public_key, &mut b"old key".to_vec());
-                    oldest_packets.push((peer.addr, packet));
-                }
-            }
+    let establish = |victim: &mut LimitPeer, peer: &mut LimitPeer| {
+        if victim_initiates {
+            victim.establish(peer)
+        } else {
+            peer.establish(victim)
         }
-        if round == 1 {
-            for (from, packet) in &oldest_packets {
-                victim.receive(packet.clone(), *from).unwrap();
-            }
-        } else if round == 2 {
-            for (from, packet) in &oldest_packets {
-                // Require a missing receiver index, not merely a replay error.
-                assert!(matches!(
-                    victim.receive(packet.clone(), *from),
-                    Err(monad_wireauth::Error::SessionIndexNotFound { .. })
-                ));
-            }
-        }
-    }
-    assert_eq!(expected_transports, (4 * limit) as u64);
+    };
     for peer in &mut peers {
+        establish(&mut victim, peer).unwrap();
+    }
+    assert_eq!(
+        victim.metric(DEFAULT_METRICS.state_transport_sessions),
+        limit as u64
+    );
+
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.addr.set_port((9100 + i).try_into().unwrap());
+        establish(&mut victim, peer).unwrap();
+        assert_eq!(
+            victim.metric(DEFAULT_METRICS.state_transport_sessions),
+            limit as u64
+        );
         let packet = encrypt(
             &mut victim.api,
             &peer.public_key,
@@ -1727,46 +1699,47 @@ fn test_existing_peer_exception_bounds_established_sessions(
         );
         assert_eq!(decrypt(&mut peer.api, &packet, victim.addr), b"after rekey");
     }
-    let decrypt_errors = victim.metric(DEFAULT_METRICS.error_decrypt);
 
-    let mut extra = LimitPeer::new("10.0.0.2:9999", Config::default());
-    let result = if victim_initiates {
-        victim.establish(&mut extra)
+    let opposite = if victim_initiates {
+        peers[0].establish(&mut victim)
     } else {
-        extra.establish(&mut victim)
+        victim.establish(&mut peers[0])
     };
     assert!(
-        matches!(result, Err(monad_wireauth::Error::TooManyEstablishedPeersForIp { limit: actual, .. }) if actual == limit)
+        matches!(opposite, Err(monad_wireauth::Error::TooManyEstablishedSessionsForIp { limit: actual, .. }) if actual == limit)
+    );
+    let mut extra = LimitPeer::new("10.0.0.2:9999", Config::default());
+    assert!(
+        matches!(establish(&mut victim, &mut extra), Err(monad_wireauth::Error::TooManyEstablishedSessionsForIp { limit: actual, .. }) if actual == limit)
     );
     assert!(!victim.api.is_connected_public_key(&extra.public_key));
     assert_eq!(
         victim.metric(DEFAULT_METRICS.error_established_peer_limit),
-        1
+        2
     );
     assert_eq!(victim.metric(DEFAULT_METRICS.error_session_exhausted), 0);
-    assert_eq!(victim.metric(DEFAULT_METRICS.error_decrypt), decrypt_errors);
     assert_eq!(victim.metric(DEFAULT_METRICS.state_initiating_sessions), 0);
     assert_eq!(victim.metric(DEFAULT_METRICS.state_responding_sessions), 0);
     assert_eq!(
         victim.metric(DEFAULT_METRICS.state_allocated_indices),
-        expected_transports
+        limit as u64
     );
 
     victim.api.disconnect(&peers[0].public_key);
-    if victim_initiates {
-        victim.establish(&mut extra).unwrap();
-    } else {
-        extra.establish(&mut victim).unwrap();
-    }
+    establish(&mut victim, &mut extra).unwrap();
     assert!(victim.api.is_connected_public_key(&extra.public_key));
+    assert_eq!(
+        victim.metric(DEFAULT_METRICS.state_transport_sessions),
+        limit as u64
+    );
 }
 
 #[rstest::rstest]
 #[case(true)]
 #[case(false)]
-fn test_peer_allowance_survives_old_session_expiry(#[case] victim_initiates: bool) {
+fn test_expiry_releases_one_ip_slot(#[case] victim_initiates: bool) {
     let config = Config {
-        max_established_peers_per_ip: 1,
+        max_established_sessions_per_ip: 2,
         session_timeout: Duration::from_secs(1000),
         session_timeout_jitter: Duration::ZERO,
         keepalive_interval: Duration::from_secs(1000),
@@ -1787,17 +1760,20 @@ fn test_peer_allowance_survives_old_session_expiry(#[case] victim_initiates: boo
             peer.establish(&mut victim).unwrap();
         }
     }
+    assert_eq!(victim.metric(DEFAULT_METRICS.state_transport_sessions), 2);
+    assert!(matches!(
+        extra.establish(&mut victim),
+        Err(monad_wireauth::Error::TooManyEstablishedSessionsForIp { .. })
+    ));
     victim.context.advance_time(Duration::from_millis(2100));
     victim.api.tick();
     assert_eq!(victim.metric(DEFAULT_METRICS.state_transport_sessions), 1);
-    assert!(matches!(
-        extra.establish(&mut victim),
-        Err(monad_wireauth::Error::TooManyEstablishedPeersForIp { .. })
-    ));
+    extra.establish(&mut victim).unwrap();
+    assert_eq!(victim.metric(DEFAULT_METRICS.state_transport_sessions), 2);
     victim.context.advance_time(Duration::from_secs(3));
     victim.api.tick();
-    assert_eq!(victim.metric(DEFAULT_METRICS.state_transport_sessions), 0);
-    extra.establish(&mut victim).unwrap();
+    assert_eq!(victim.metric(DEFAULT_METRICS.state_transport_sessions), 1);
+    assert!(victim.api.is_connected_public_key(&extra.public_key));
 }
 
 #[test]
@@ -1805,7 +1781,7 @@ fn test_existing_identity_must_fit_new_ip_limit() {
     let mut victim = LimitPeer::new(
         "10.0.0.1:9000",
         Config {
-            max_established_peers_per_ip: 1,
+            max_established_sessions_per_ip: 1,
             ..Config::default()
         },
     );
@@ -1816,7 +1792,7 @@ fn test_existing_identity_must_fit_new_ip_limit() {
     moving.addr = "10.0.0.3:9001".parse().unwrap();
     assert!(matches!(
         moving.establish(&mut victim),
-        Err(monad_wireauth::Error::TooManyEstablishedPeersForIp { .. })
+        Err(monad_wireauth::Error::TooManyEstablishedSessionsForIp { .. })
     ));
     victim.api.disconnect(&resident.public_key);
     moving.establish(&mut victim).unwrap();
@@ -1824,7 +1800,7 @@ fn test_existing_identity_must_fit_new_ip_limit() {
     let mut extra = LimitPeer::new("10.0.0.2:9001", Config::default());
     assert!(matches!(
         extra.establish(&mut victim),
-        Err(monad_wireauth::Error::TooManyEstablishedPeersForIp { .. })
+        Err(monad_wireauth::Error::TooManyEstablishedSessionsForIp { .. })
     ));
     victim.api.disconnect(&moving.public_key);
     extra.establish(&mut victim).unwrap();
@@ -1911,7 +1887,7 @@ fn test_pending_peer_does_not_reserve_established_allowance() {
     let mut victim = LimitPeer::new(
         "10.0.0.1:9000",
         Config {
-            max_established_peers_per_ip: 1,
+            max_established_sessions_per_ip: 1,
             ..Config::default()
         },
     );
@@ -1934,7 +1910,7 @@ fn test_pending_peer_does_not_reserve_established_allowance() {
     let confirmation = collect::<DataPacketHeader>(&mut pending.api);
     assert!(matches!(
         victim.receive(confirmation, pending.addr),
-        Err(monad_wireauth::Error::TooManyEstablishedPeersForIp { .. })
+        Err(monad_wireauth::Error::TooManyEstablishedSessionsForIp { .. })
     ));
     assert!(victim.api.is_connected_public_key(&honest.public_key));
     assert!(!victim

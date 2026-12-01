@@ -849,7 +849,11 @@ where
     };
 
     let shared_key = Arc::new(identity);
-    let wireauth_config = monad_wireauth::Config::default();
+    let wireauth_config = monad_wireauth::Config {
+        total_transport_sessions: network_config.udp_sessions_limit,
+        max_established_sessions_per_ip: network_config.udp_per_ip_sessions_limit,
+        ..monad_wireauth::Config::default()
+    };
     let auth_protocol = WireAuthProtocol::new(
         &monad_raptorcast::auth::metrics::UDP_METRICS,
         wireauth_config.clone(),
