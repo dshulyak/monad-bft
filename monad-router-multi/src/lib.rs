@@ -106,9 +106,10 @@ where
     {
         // Peer discovery needs to be shared among primary and secondary
         let pdd = PeerDiscoveryDriver::new(peer_discovery_builder);
+        let peer_table = pdd.peers_table();
         let shared_pdd = Arc::new(Mutex::new(pdd));
 
-        let mut dp = dataplane_builder.build();
+        let mut dp = dataplane_builder.build_with_peer_table(peer_table);
         assert!(dp.block_until_ready(Duration::from_secs(1)));
         let dataplane_metrics = dp.metrics().clone();
 

@@ -49,6 +49,7 @@ struct LimitsInner {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LimitError {
     Banned,
+    TrustRevoked,
     Total { count: usize, limit: usize },
     PerIp { count: usize, limit: usize },
 }
@@ -79,7 +80,7 @@ impl Limits {
     }
 
     pub(crate) fn is_banned(&self, ip: IpAddr) -> bool {
-        self.addrlist.status(&ip) == Status::Banned
+        self.addrlist.banned_at(&ip).is_some()
     }
 
     pub(crate) fn try_acquire(&self, ip: IpAddr) -> Result<Permit, LimitError> {
@@ -121,14 +122,22 @@ impl Limits {
 }
 
 impl Permit {
-    pub(crate) fn is_banned(&self) -> bool {
-        self.limits.is_banned(self.ip)
+    pub(crate) fn is_exempt(&self) -> bool {
+        matches!(self.quota, Quota::Exempt)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), LimitError> {
+        match self.limits.addrlist.status(&self.ip) {
+            Status::Banned => Err(LimitError::Banned),
+            Status::Unknown if self.is_exempt() => Err(LimitError::TrustRevoked),
+            _ => Ok(()),
+        }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if matches!(self.quota, Quota::Exempt) {
+        if self.is_exempt() {
             return;
         }
         let mut inner = self.limits.inner.borrow_mut();

@@ -104,14 +104,20 @@ async fn task_accepted_connection(
     _active_connection: ActiveConnectionGuard,
 ) {
     let conn_id = registration.conn_id;
-    let connection = TcpConnectionGuard::new(context.tcp_control_map.clone(), addr, conn_id);
-    // A ban can arrive after admission but before this task registers for disconnects.
-    if permit.is_banned() {
+    let connection = TcpConnectionGuard::new(
+        context.tcp_control_map.clone(),
+        addr,
+        conn_id,
+        permit.is_exempt(),
+    );
+    // Trust and bans can change between admission and registration.
+    if let Err(err) = permit.check() {
         context.metrics.tcp_inbound_connections_rejected.inc();
         debug!(
             conn_id,
             ?addr,
-            "banned address, dropping accepted tcp connection"
+            ?err,
+            "TCP permit is no longer valid, dropping accepted connection"
         );
         drop_queued_messages(&mut msg_receiver, &context.metrics);
         return;

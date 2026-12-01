@@ -1107,7 +1107,7 @@ where
                     if self.current_epoch < epoch {
                         trace!(?epoch, ?round, "RaptorCast UpdateCurrentRound");
 
-                        {
+                        if !self.dataplane_control.uses_peer_table_reader() {
                             let pd_driver = self.peer_discovery_driver.lock().unwrap();
                             let added: Vec<_> = self
                                 .epoch_validators

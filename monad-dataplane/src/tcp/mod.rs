@@ -15,7 +15,7 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Error, ErrorKind},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
@@ -24,6 +24,10 @@ use std::{
     time::Duration,
 };
 
+use monad_peer_discovery::{
+    peers_table::{PeerChange, PeerUpdate},
+    NameRecord,
+};
 use monoio::{
     io::{AsyncWriteRentExt, Splitable},
     net::{
@@ -32,15 +36,18 @@ use monoio::{
     },
     select, spawn,
 };
-use tokio::sync::{mpsc, watch};
-use tracing::{trace, warn};
+use tokio::sync::{
+    broadcast::{error::RecvError, Receiver},
+    mpsc, watch,
+};
+use tracing::{debug, trace, warn};
 use zerocopy::{
     byteorder::little_endian::{U32, U64},
     FromBytes, Immutable, IntoBytes,
 };
 
 use super::{RecvTcpMsg, TcpMsg, TcpSocketId};
-use crate::{metrics::DataplaneMetrics, Addrlist};
+use crate::{addrlist::Status, metrics::DataplaneMetrics, Addrlist};
 
 mod conn;
 pub mod rx;
@@ -144,19 +151,25 @@ enum DisconnectState {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct TcpConnection(watch::Sender<DisconnectState>);
+pub(crate) struct TcpConnection {
+    disconnect: watch::Sender<DisconnectState>,
+    exempt: bool,
+}
 
 impl TcpConnection {
-    pub(crate) fn new() -> Self {
-        Self(watch::channel(DisconnectState::NotRequested).0)
+    pub(crate) fn new(exempt: bool) -> Self {
+        Self {
+            disconnect: watch::channel(DisconnectState::NotRequested).0,
+            exempt,
+        }
     }
 
     pub(crate) fn disconnect(&self) {
-        self.0.send_replace(DisconnectState::Requested);
+        self.disconnect.send_replace(DisconnectState::Requested);
     }
 
     pub(crate) async fn disconnected(&self) {
-        let mut rx = self.0.subscribe();
+        let mut rx = self.disconnect.subscribe();
         let state = *rx.borrow_and_update();
         if state == DisconnectState::NotRequested {
             let _ = rx.changed().await;
@@ -165,7 +178,7 @@ impl TcpConnection {
 
     #[cfg(test)]
     fn is_disconnected(&self) -> bool {
-        *self.0.borrow() == DisconnectState::Requested
+        *self.disconnect.borrow() == DisconnectState::Requested
     }
 }
 
@@ -261,9 +274,9 @@ pub(crate) struct TcpConnectionGuard {
 }
 
 impl TcpConnectionGuard {
-    fn new(control: TcpControl, addr: SocketAddr, conn_id: u64) -> Self {
+    fn new(control: TcpControl, addr: SocketAddr, conn_id: u64, exempt: bool) -> Self {
         let id = (addr.ip(), addr.port(), conn_id);
-        let connection = TcpConnection::new();
+        let connection = TcpConnection::new(exempt);
         control.register(id, connection.clone());
         trace!(conn_id, ?addr, "starting tcp connection task");
         Self {
@@ -439,6 +452,83 @@ impl TcpControl {
         self.0.lock().unwrap().remove(id);
     }
 
+    pub(crate) async fn watch_peer_changes<K>(
+        self,
+        addrlist: Arc<Addrlist>,
+        mut updates: Receiver<Arc<PeerUpdate<K>>>,
+    ) {
+        loop {
+            match updates.recv().await {
+                Ok(update) => {
+                    let affected_ips: HashSet<_> = update
+                        .changes
+                        .iter()
+                        .filter_map(|change| match change {
+                            PeerChange::Removed {
+                                role,
+                                name_record: Some(record),
+                                ..
+                            } if role.is_validator() => Some(record.ip()),
+                            PeerChange::NameRecordChanged {
+                                roles,
+                                previous: Some(previous),
+                                current,
+                                ..
+                            } if roles.is_validator()
+                                && current.as_ref().map(NameRecord::ip) != Some(previous.ip()) =>
+                            {
+                                Some(previous.ip())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for ip in affected_ips {
+                        self.disconnect_revoked_at_ip(&addrlist, IpAddr::V4(ip));
+                    }
+                }
+                Err(RecvError::Lagged(_)) => self.disconnect_revoked(&addrlist),
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }
+
+    pub(crate) fn disconnect_revoked(&self, addrlist: &Addrlist) {
+        let exempt: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, connection)| connection.exempt)
+            .map(|((ip, _, _), connection)| (*ip, connection.clone()))
+            .collect();
+        Self::disconnect_if_revoked(addrlist, &exempt);
+    }
+
+    pub(crate) fn disconnect_revoked_at_ip(&self, addrlist: &Addrlist, ip: IpAddr) {
+        let exempt: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .range((ip, u16::MIN, u64::MIN)..=(ip, u16::MAX, u64::MAX))
+            .filter(|(_, connection)| connection.exempt)
+            .map(|(_, connection)| (ip, connection.clone()))
+            .collect();
+        Self::disconnect_if_revoked(addrlist, &exempt);
+    }
+
+    fn disconnect_if_revoked(addrlist: &Addrlist, exempt: &[(IpAddr, TcpConnection)]) {
+        for connections in exempt.chunk_by(|(left, _), (right, _)| left == right) {
+            let ip = connections[0].0;
+            if addrlist.status(&ip) == Status::Trusted {
+                continue;
+            }
+            debug!(%ip, count = connections.len(), "closing TCP connections after trust revocation");
+            for (_, connection) in connections {
+                connection.disconnect();
+            }
+        }
+    }
+
     #[allow(unused)]
     pub(crate) fn disconnect_ip(&self, ip: IpAddr) {
         let map = self.0.lock().unwrap();
@@ -500,7 +590,7 @@ mod tests {
 
     #[rstest]
     fn test_register_and_unregister(tcp_control: TcpControl, tcp_id: TcpIdentifier) {
-        let connection = TcpConnection::new();
+        let connection = TcpConnection::new(false);
         tcp_control.register(tcp_id, connection.clone());
         tcp_control.unregister(&tcp_id);
         tcp_control.disconnect_socket(tcp_id.0, tcp_id.1);
@@ -509,14 +599,43 @@ mod tests {
 
     #[rstest]
     fn test_multiple_registrations_same_id(tcp_control: TcpControl, tcp_id: TcpIdentifier) {
-        let connection1 = TcpConnection::new();
-        let connection2 = TcpConnection::new();
+        let connection1 = TcpConnection::new(false);
+        let connection2 = TcpConnection::new(false);
         tcp_control.register(tcp_id, connection1.clone());
         tcp_control.register(tcp_id, connection2.clone());
 
         tcp_control.disconnect_socket(tcp_id.0, tcp_id.1);
         assert!(!connection1.is_disconnected());
         assert!(connection2.is_disconnected());
+    }
+
+    #[rstest]
+    #[case::full_scan(false)]
+    #[case::single_ip(true)]
+    fn trust_revocation_disconnects_only_exempt_connections(#[case] single_ip: bool) {
+        let revoked: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+        let retained: IpAddr = Ipv4Addr::new(127, 0, 0, 2).into();
+        let addrlist = Addrlist::new_with_trusted([revoked, retained].into_iter());
+        let control = TcpControl::new();
+        let old_exempt = TcpConnection::new(true);
+        let counted = TcpConnection::new(false);
+        let still_exempt = TcpConnection::new(true);
+        control.register((revoked, 8000, 1), old_exempt.clone());
+        control.register((revoked, 8001, 2), counted.clone());
+        control.register((retained, 8000, 3), still_exempt.clone());
+
+        addrlist.remove_trusted(&revoked);
+        if single_ip {
+            control.disconnect_revoked_at_ip(&addrlist, retained);
+            assert!(!old_exempt.is_disconnected());
+            control.disconnect_revoked_at_ip(&addrlist, revoked);
+        } else {
+            control.disconnect_revoked(&addrlist);
+        }
+
+        assert!(old_exempt.is_disconnected());
+        assert!(!counted.is_disconnected());
+        assert!(!still_exempt.is_disconnected());
     }
 
     #[rstest]
@@ -556,7 +675,7 @@ mod tests {
         let mut connections = HashMap::new();
 
         for (i, &socket) in sockets.iter().enumerate() {
-            let connection = TcpConnection::new();
+            let connection = TcpConnection::new(false);
             tcp_control.register(socket, connection.clone());
             connections.insert(i, connection);
         }
@@ -613,7 +732,7 @@ mod tests {
         let mut connections = HashMap::new();
 
         for (i, &socket) in sockets.iter().enumerate() {
-            let connection = TcpConnection::new();
+            let connection = TcpConnection::new(false);
             tcp_control.register(socket, connection.clone());
             connections.insert(i, connection);
         }

@@ -20,6 +20,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use monad_peer_discovery::peers_table::PeerTableReader;
 use monoio::time::Instant;
 
 #[derive(Debug, PartialEq)]
@@ -84,9 +85,10 @@ impl AddrEntry {
 #[derive(Debug)]
 struct Entries(HashMap<IpAddr, AddrEntry>);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Addrlist {
     entries: Arc<Mutex<Entries>>,
+    peer_table_reader: Option<Arc<dyn PeerTableReader>>,
 }
 
 impl Entries {
@@ -148,6 +150,7 @@ impl Addrlist {
     pub(crate) fn new() -> Self {
         Self {
             entries: Arc::new(Mutex::new(Entries::new())),
+            peer_table_reader: None,
         }
     }
 
@@ -157,6 +160,18 @@ impl Addrlist {
             addrlist.add_trusted(&ip);
         }
         addrlist
+    }
+
+    pub(crate) fn with_peer_table_reader(
+        mut self,
+        reader: Option<Arc<dyn PeerTableReader>>,
+    ) -> Self {
+        self.peer_table_reader = reader;
+        self
+    }
+
+    pub(crate) fn uses_peer_table_reader(&self) -> bool {
+        self.peer_table_reader.is_some()
     }
 
     pub(crate) fn add_trusted(&self, addr: &IpAddr) {
@@ -200,7 +215,16 @@ impl Addrlist {
     }
 
     pub(crate) fn status(&self, addr: &IpAddr) -> Status {
-        self.entries.lock().unwrap().status(addr)
+        let status = self.entries.lock().unwrap().status(addr);
+        if status == Status::Unknown
+            && self
+                .peer_table_reader
+                .as_ref()
+                .is_some_and(|reader| reader.is_prioritized_ip(*addr))
+        {
+            return Status::Trusted;
+        }
+        status
     }
 }
 
