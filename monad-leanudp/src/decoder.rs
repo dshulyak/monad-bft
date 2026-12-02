@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     convert::Infallible,
     hash::Hash,
     time::Instant,
@@ -29,8 +29,8 @@ use zerocopy::FromBytes;
 use crate::{
     metrics::*,
     pool::{EvictionKind, FragmentInput, IdentityUsage, MessagePool, MessageStatus, PoolConfig},
-    Config, FragmentPolicy, IdentityScore, PacketHeader, LEANUDP_HEADER_SIZE,
-    LEANUDP_PROTOCOL_VERSION,
+    Config, DedicatedIdentitySource, FragmentPolicy, IdentityScore, PacketHeader,
+    LEANUDP_HEADER_SIZE, LEANUDP_PROTOCOL_VERSION,
 };
 
 macro_rules! ensure {
@@ -440,26 +440,37 @@ where
         let identities = identities.into_iter().collect::<HashSet<_>>();
         self.dedicated_pools
             .retain(|identity, _| identities.contains(identity));
-        let dedicated_messages_gauge = self
-            .metrics
-            .gauge(GAUGE_LEANUDP_POOL_DEDICATED_MESSAGES)
-            .clone();
-
         for identity in identities {
-            if self.dedicated_pools.contains_key(&identity) {
-                continue;
+            self.add_dedicated_identity(identity);
+        }
+    }
+
+    pub fn update_dedicated_identities(
+        &mut self,
+        identities: impl IntoIterator<Item = I>,
+        source: &impl DedicatedIdentitySource<I>,
+    ) {
+        for identity in identities {
+            if source.is_dedicated(&identity) {
+                self.add_dedicated_identity(identity);
+            } else {
+                self.dedicated_pools.remove(&identity);
             }
+        }
+    }
+
+    fn add_dedicated_identity(&mut self, identity: I) {
+        if let Entry::Vacant(entry) = self.dedicated_pools.entry(identity) {
             let rng = StdRng::from_rng(&mut self.dedicated_pool_rng)
                 .expect("failed to seed dedicated identity pool rng");
-            self.dedicated_pools.insert(
-                identity,
-                MessagePool::new(
-                    self.dedicated_pool_config.clone(),
-                    rng,
-                    IdentityUsage::with_limit(self.max_messages_per_dedicated_identity),
-                    dedicated_messages_gauge.clone(),
-                ),
-            );
+            entry.insert(MessagePool::new(
+                self.dedicated_pool_config.clone(),
+                rng,
+                IdentityUsage::with_limit(self.max_messages_per_dedicated_identity),
+                self.metrics
+                    .gauge(GAUGE_LEANUDP_POOL_DEDICATED_MESSAGES)
+                    .clone(),
+            ));
         }
     }
 

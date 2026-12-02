@@ -18,8 +18,8 @@ use std::{hash::Hash, marker::PhantomData};
 use bytes::{BufMut, Bytes, BytesMut};
 use monad_executor::ExecutorMetricsChain;
 use monad_leanudp::{
-    Config, DecodeError, DecodeOutcome, Decoder, EncodeError, Encoder, FragmentPolicy,
-    IdentityScore, PacketHeader, SystemClock,
+    Config, DecodeError, DecodeOutcome, Decoder, DedicatedIdentitySource, EncodeError, Encoder,
+    FragmentPolicy, IdentityScore, PacketHeader, SystemClock,
 };
 use monad_peer_score::PeerStatus;
 use thiserror::Error;
@@ -125,6 +125,14 @@ where
 
     pub fn set_dedicated_identities(&mut self, identities: impl IntoIterator<Item = N>) {
         self.decoder.set_dedicated_identities(identities);
+    }
+
+    pub(crate) fn update_dedicated_identities(
+        &mut self,
+        identities: impl IntoIterator<Item = N>,
+        source: &impl DedicatedIdentitySource<N>,
+    ) {
+        self.decoder.update_dedicated_identities(identities, source);
     }
 
     pub fn metrics(&self) -> ExecutorMetricsChain<'_> {
