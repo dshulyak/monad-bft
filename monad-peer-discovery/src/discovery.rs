@@ -39,7 +39,7 @@ use crate::{
     TimerKind,
     ipv4_validation::{IpCheckError, validate_socket_ipv4_address},
     message::MAX_PEER_IN_RESPONSE,
-    peers_table::{PeerInfo, PeerRole, PeerRoles, PeersTable, PeersTableReader},
+    peers_table::{PeerInfo, PeerRole, PeerRoles, PeersTable},
 };
 
 type RateLimiter<C> = governor::RateLimiter<
@@ -943,8 +943,8 @@ where
 {
     type SignatureType = ST;
 
-    fn peers_table(&self) -> Option<PeersTableReader<CertificateSignaturePubKey<ST>>> {
-        Some(self.peers_table.reader())
+    fn peers_table(&self) -> Option<PeersTable<CertificateSignaturePubKey<ST>>> {
+        Some(self.peers_table.clone())
     }
 
     fn send_ping(

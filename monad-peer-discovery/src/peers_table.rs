@@ -20,6 +20,7 @@ use std::{
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use futures::{Stream, ready};
@@ -28,11 +29,17 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::NameRecord;
 
+mod bans;
+use bans::BanTable;
+pub use bans::{BanChange, BanHandle};
+
 const PEER_UPDATE_CAPACITY: usize = 2048;
 
-/// Reads confirmed IP priority for current and next-epoch validators.
+/// Reads peer priority and ban state for transport subsystems.
 pub trait PeerTableReader: Send + Sync {
     fn is_prioritized_ip(&self, ip: IpAddr) -> bool;
+    fn is_banned(&self, ip: IpAddr) -> bool;
+    fn subscribe_ban_changes(&self) -> Receiver<BanChange>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,9 +171,11 @@ struct Entries<K> {
 struct Shared<K> {
     entries: RwLock<Entries<K>>,
     updates: WeakSender<Arc<PeerUpdate<K>>>,
+    bans: Arc<BanTable>,
 }
 
-pub(crate) struct PeersTable<K> {
+#[derive(Clone)]
+pub struct PeersTable<K> {
     shared: Arc<Shared<K>>,
     updates: Sender<Arc<PeerUpdate<K>>>,
 }
@@ -174,8 +183,21 @@ pub(crate) struct PeersTable<K> {
 #[derive(Clone)]
 pub struct PeersTableReader<K>(Arc<Shared<K>>);
 
+impl PeersTable<()> {
+    /// Creates a table for a dataplane running without peer discovery.
+    pub fn with_ban_duration(ban_duration: Duration) -> Self {
+        Self::new(BanTable::new(ban_duration))
+    }
+}
+
 impl<K> Default for PeersTable<K> {
     fn default() -> Self {
+        Self::new(BanTable::default())
+    }
+}
+
+impl<K> PeersTable<K> {
+    fn new(bans: BanTable) -> Self {
         let (updates, _) = broadcast::channel(PEER_UPDATE_CAPACITY);
         Self {
             shared: Arc::new(Shared {
@@ -187,6 +209,7 @@ impl<K> Default for PeersTable<K> {
                     by_ip: HashMap::new(),
                 }),
                 updates: updates.downgrade(),
+                bans: Arc::new(bans),
             }),
             updates,
         }
@@ -194,8 +217,12 @@ impl<K> Default for PeersTable<K> {
 }
 
 impl<K: Copy + Eq + Hash> PeersTable<K> {
-    pub(crate) fn reader(&self) -> PeersTableReader<K> {
+    pub fn reader(&self) -> PeersTableReader<K> {
         PeersTableReader(self.shared.clone())
+    }
+
+    pub fn ban_handle(&self) -> BanHandle {
+        BanHandle::new(self.shared.bans.clone())
     }
 
     pub(crate) fn set_peer(&mut self, key: K, info: PeerInfo) {
@@ -360,6 +387,14 @@ impl<K: Copy + Eq + Hash> PeersTableReader<K> {
 impl<K: Copy + Eq + Hash + Send + Sync> PeerTableReader for PeersTableReader<K> {
     fn is_prioritized_ip(&self, ip: IpAddr) -> bool {
         self.has_matching_roles_at_ip(ip, PeerRoles::is_validator)
+    }
+
+    fn is_banned(&self, ip: IpAddr) -> bool {
+        self.0.bans.is_banned(ip)
+    }
+
+    fn subscribe_ban_changes(&self) -> Receiver<BanChange> {
+        self.0.bans.subscribe_ban_changes()
     }
 }
 

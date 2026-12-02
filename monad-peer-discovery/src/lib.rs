@@ -41,8 +41,8 @@ pub mod ipv4_validation;
 pub mod message;
 pub mod mock;
 pub mod peers_table;
-
 pub use message::PeerDiscoveryMessage;
+use peers_table::PeersTable;
 
 #[derive(Debug, Clone)]
 pub struct PeerSource<PK: monad_crypto::certificate_signature::PubKey> {
@@ -839,10 +839,7 @@ pub enum PeerDiscoveryCommand<ST: CertificateSignatureRecoverable> {
 pub trait PeerDiscoveryAlgo {
     type SignatureType: CertificateSignatureRecoverable;
 
-    fn peers_table(
-        &self,
-    ) -> Option<peers_table::PeersTableReader<CertificateSignaturePubKey<Self::SignatureType>>>
-    {
+    fn peers_table(&self) -> Option<PeersTable<CertificateSignaturePubKey<Self::SignatureType>>> {
         None
     }
 
