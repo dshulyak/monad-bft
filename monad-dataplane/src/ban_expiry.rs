@@ -13,66 +13,31 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::VecDeque, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{future::pending, sync::Arc};
 
-use monoio::{
-    select,
-    time::{sleep, Instant, Sleep},
-};
-use tokio::sync::mpsc;
-use tracing::{debug, info, trace};
+use monad_peer_discovery::peers_table::{BanHandle, PeerTableReader};
+use monoio::{select, time::sleep_until};
+use tokio::sync::broadcast::error::RecvError;
 
-use crate::addrlist::Addrlist;
-
-pub(crate) async fn task(
-    addrlist: Arc<Addrlist>,
-    mut banned_connections: mpsc::UnboundedReceiver<(IpAddr, Instant)>,
-    ban_duration: Duration,
-) {
-    let mut queue: VecDeque<(IpAddr, Instant)> = VecDeque::new();
-    let mut ticker: Option<Pin<Box<Sleep>>> = None;
+pub(crate) async fn task(table: Arc<dyn PeerTableReader>, bans: BanHandle) {
+    let mut updates = table.subscribe_ban_changes();
     loop {
+        let next_expiry = bans.next_expiry();
         select! {
-           _ = async {
-                match &mut ticker {
-                    Some(t) => t.await,
-                    None => std::future::pending().await,
+            result = updates.recv() => match result {
+                Err(RecvError::Lagged(_)) => updates = table.subscribe_ban_changes(),
+                Err(RecvError::Closed) => return,
+                Ok(_) => {}
+            },
+            _ = async {
+                if let Some((deadline, _)) = next_expiry {
+                    sleep_until(deadline.into()).await;
+                } else {
+                    pending::<()>().await;
                 }
             } => {
-                while let Some((addr, timestamp)) = queue.front() {
-                    // we track two timestamps
-                    // 1. when ip address was last banned
-                    // 2. and when it was inserted into the queue for expiry
-                    // we separate them so that ban can be re-newed before original ban has expired
-                    let elapsed = timestamp.elapsed();
-                    if elapsed >= ban_duration {
-                        addrlist.banned_at(addr).is_some_and(|banned_at| banned_at.elapsed() >= ban_duration)
-                            .then(|| {
-                                debug!(%addr, "unban");
-                                addrlist.unban(addr)
-                            });
-                        queue.pop_front();
-                    } else {
-                        trace!("renew ticker");
-                        ticker = Some(Box::pin(sleep(ban_duration.saturating_sub(elapsed))));
-                        break;
-                    }
-                }
-                queue.is_empty().then(|| ticker = None);
-            },
-            banned = banned_connections.recv() => {
-                match banned {
-                    Some((addr, timestamp)) => {
-                        debug!(%addr, ?timestamp, "ban");
-                        queue.push_back((addr, timestamp));
-                        if ticker.is_none() {
-                            ticker = Some(Box::pin(sleep(ban_duration)));
-                        }
-                    },
-                    None => {
-                        info!("task for ban expiry is stopped");
-                        break;
-                    },
+                if let Some((_, ip)) = next_expiry {
+                    bans.unban(ip);
                 }
             }
         }
@@ -81,116 +46,31 @@ pub(crate) async fn task(
 
 #[cfg(test)]
 mod tests {
-    use std::{net::IpAddr, pin::pin, sync::Arc, task::Poll, time::Duration};
+    use std::{net::Ipv4Addr, time::Duration};
 
-    use futures::poll;
-    use monoio::time::{sleep, Instant};
-    use rstest::*;
-    use tokio::sync::mpsc;
+    use monad_peer_discovery::peers_table::{BanChange, PeersTable};
+    use monoio::{spawn, time::timeout};
 
-    use crate::{
-        addrlist::{Addrlist, Status},
-        ban_expiry,
-    };
+    use super::*;
 
-    // NOTE(dshulyak)
-    // monoio doesn't support advancing time manually hence we have to use sleep in the tests below.
-    // also the futures are manually polled, so expect tests to fail if logic in select! above was changed
+    #[monoio::test(enable_timer = true)]
+    async fn expires_bans_after_a_notification() {
+        let table = PeersTable::with_ban_duration(Duration::from_millis(20));
+        let bans = table.ban_handle();
+        let reader = Arc::new(table.reader());
+        let ip = Ipv4Addr::LOCALHOST.into();
+        let mut changes = reader.subscribe_ban_changes();
+        spawn(task(reader.clone(), bans.clone()));
+        bans.ban(ip);
 
-    #[fixture]
-    fn addrlist() -> Arc<Addrlist> {
-        Arc::new(Addrlist::new())
-    }
-
-    #[fixture]
-    fn ban_duration() -> Duration {
-        Duration::from_millis(100)
-    }
-
-    #[fixture]
-    fn expiry_channel() -> (
-        mpsc::UnboundedSender<(IpAddr, Instant)>,
-        mpsc::UnboundedReceiver<(IpAddr, Instant)>,
-    ) {
-        mpsc::unbounded_channel()
-    }
-
-    #[fixture]
-    fn addr() -> IpAddr {
-        "127.0.0.1".parse().unwrap()
-    }
-
-    #[rstest]
-    #[monoio::test(timer_enabled = true)]
-    async fn test_no_work(
-        addrlist: Arc<Addrlist>,
-        #[from(expiry_channel)] (_tx, rx): (
-            mpsc::UnboundedSender<(IpAddr, Instant)>,
-            mpsc::UnboundedReceiver<(IpAddr, Instant)>,
-        ),
-        ban_duration: Duration,
-    ) {
-        let mut ban_expiry_future = pin!(ban_expiry::task(addrlist.clone(), rx, ban_duration));
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-    }
-
-    #[rstest]
-    #[monoio::test(timer_enabled = true)]
-    async fn test_single_expiry(
-        addrlist: Arc<Addrlist>,
-        #[from(expiry_channel)] (tx, rx): (
-            mpsc::UnboundedSender<(IpAddr, Instant)>,
-            mpsc::UnboundedReceiver<(IpAddr, Instant)>,
-        ),
-        ban_duration: Duration,
-        addr: IpAddr,
-    ) {
-        let now = Instant::now();
-        addrlist.ban(&addr, now);
-        tx.send((addr, now)).unwrap();
-
-        let mut ban_expiry_future = pin!(ban_expiry::task(addrlist.clone(), rx, ban_duration));
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-
-        assert_eq!(addrlist.status(&addr), Status::Banned);
-
-        sleep(ban_duration + Duration::from_millis(1)).await;
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-        assert_eq!(addrlist.status(&addr), Status::Unknown);
-    }
-
-    #[rstest]
-    #[monoio::test(timer_enabled = true)]
-    async fn test_renewed_expiry(
-        addrlist: Arc<Addrlist>,
-        #[from(expiry_channel)] (tx, rx): (
-            mpsc::UnboundedSender<(IpAddr, Instant)>,
-            mpsc::UnboundedReceiver<(IpAddr, Instant)>,
-        ),
-        ban_duration: Duration,
-        addr: IpAddr,
-    ) {
-        let now = Instant::now();
-        addrlist.ban(&addr, now);
-        tx.send((addr, now)).unwrap();
-
-        let mut ban_expiry_future = pin!(ban_expiry::task(addrlist.clone(), rx, ban_duration));
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-        assert_eq!(addrlist.status(&addr), Status::Banned);
-
-        sleep(ban_duration / 2).await;
-
-        let now = Instant::now();
-        addrlist.ban(&addr, now);
-        tx.send((addr, now)).unwrap();
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-
-        sleep(ban_duration / 2 + Duration::from_millis(1)).await;
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-        assert_eq!(addrlist.status(&addr), Status::Banned);
-
-        sleep(ban_duration / 2 + Duration::from_millis(1)).await;
-        assert_eq!(poll!(&mut ban_expiry_future), Poll::Pending);
-        assert_eq!(addrlist.status(&addr), Status::Unknown);
+        assert!(reader.is_banned(ip));
+        assert_eq!(changes.recv().await, Ok(BanChange::Banned(ip)));
+        assert_eq!(
+            timeout(Duration::from_secs(2), changes.recv())
+                .await
+                .unwrap(),
+            Ok(BanChange::Unbanned(ip)),
+        );
+        assert!(!reader.is_banned(ip));
     }
 }

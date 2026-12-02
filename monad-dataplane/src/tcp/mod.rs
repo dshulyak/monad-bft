@@ -25,7 +25,7 @@ use std::{
 };
 
 use monad_peer_discovery::{
-    peers_table::{PeerChange, PeerUpdate},
+    peers_table::{BanChange, PeerChange, PeerTableReader, PeerUpdate},
     NameRecord,
 };
 use monoio::{
@@ -342,6 +342,11 @@ pub(crate) fn spawn_tasks(
     bound_addrs_tx: std::sync::mpsc::SyncSender<Vec<(TcpSocketId, SocketAddr)>>,
     metrics: DataplaneMetrics,
 ) {
+    spawn(
+        tcp_control_map
+            .clone()
+            .watch_ban_changes(addrlist.peer_table().clone()),
+    );
     let mut bound_addrs = Vec::with_capacity(socket_configs.len());
     let registry = conn::ConnectionRegistry::new();
     let outgoing_limits = conn::Limits::new(
@@ -452,6 +457,30 @@ impl TcpControl {
         self.0.lock().unwrap().remove(id);
     }
 
+    async fn watch_ban_changes(self, table: Arc<dyn PeerTableReader>) {
+        let mut updates = table.subscribe_ban_changes();
+        self.disconnect_banned(table.as_ref());
+        loop {
+            match updates.recv().await {
+                Ok(BanChange::Banned(ip)) if table.is_banned(ip) => self.disconnect_ip(ip),
+                Err(RecvError::Lagged(_)) => {
+                    updates = table.subscribe_ban_changes();
+                    self.disconnect_banned(table.as_ref());
+                }
+                Err(RecvError::Closed) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn disconnect_banned(&self, table: &dyn PeerTableReader) {
+        for ((ip, _, _), connection) in self.0.lock().unwrap().iter() {
+            if table.is_banned(*ip) {
+                connection.disconnect();
+            }
+        }
+    }
+
     pub(crate) async fn watch_peer_changes<K>(
         self,
         addrlist: Arc<Addrlist>,
@@ -533,7 +562,7 @@ impl TcpControl {
     pub(crate) fn disconnect_ip(&self, ip: IpAddr) {
         let map = self.0.lock().unwrap();
         let mut count = 0;
-        for (id, connection) in map.range((ip, u16::MIN, u64::MIN)..(ip, u16::MAX, u64::MAX)) {
+        for (_, connection) in map.range((ip, u16::MIN, u64::MIN)..=(ip, u16::MAX, u64::MAX)) {
             connection.disconnect();
             count += 1;
         }
@@ -568,9 +597,12 @@ mod tests {
         io::ErrorKind,
         net::{IpAddr, Ipv4Addr},
         num::NonZeroU32,
+        pin::pin,
     };
 
     use bytes::BytesMut;
+    use futures::poll;
+    use monad_peer_discovery::peers_table::PeersTable;
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt, Splitable};
     use rstest::*;
     use zerocopy::IntoBytes;
@@ -586,6 +618,39 @@ mod tests {
     #[fixture]
     fn tcp_id() -> TcpIdentifier {
         (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 8080, 12345)
+    }
+
+    #[monoio::test(enable_timer = true)]
+    async fn ban_watcher_disconnects_counted_and_exempt_connections_after_lag() {
+        let control = TcpControl::new();
+        let table = PeersTable::<()>::default();
+        let bans = table.ban_handle();
+        let direct = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let lagged = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let allowed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        let direct_connection = TcpConnection::new(false);
+        let lagged_connection = TcpConnection::new(true);
+        let allowed_connection = TcpConnection::new(false);
+        control.register((direct, 8000, 1), direct_connection.clone());
+        control.register((lagged, 8000, 2), lagged_connection.clone());
+        control.register((allowed, 8000, 3), allowed_connection.clone());
+
+        let mut watcher = pin!(control.watch_ban_changes(Arc::new(table.reader())));
+        assert!(poll!(watcher.as_mut()).is_pending());
+        for _ in 0..5 {
+            bans.strike(direct);
+        }
+        assert!(poll!(watcher.as_mut()).is_pending());
+        assert!(direct_connection.is_disconnected());
+        assert!(!lagged_connection.is_disconnected());
+
+        bans.ban(lagged);
+        for offset in 0..4096 {
+            bans.ban(Ipv4Addr::from(0x0a00_0000 + offset).into());
+        }
+        assert!(poll!(watcher.as_mut()).is_pending());
+        assert!(lagged_connection.is_disconnected());
+        assert!(!allowed_connection.is_disconnected());
     }
 
     #[rstest]
@@ -615,7 +680,10 @@ mod tests {
     fn trust_revocation_disconnects_only_exempt_connections(#[case] single_ip: bool) {
         let revoked: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
         let retained: IpAddr = Ipv4Addr::new(127, 0, 0, 2).into();
-        let addrlist = Addrlist::new_with_trusted([revoked, retained].into_iter());
+        let addrlist = Addrlist::new_with_trusted(
+            [revoked, retained].into_iter(),
+            Arc::new(PeersTable::<()>::default().reader()),
+        );
         let control = TcpControl::new();
         let old_exempt = TcpConnection::new(true);
         let counted = TcpConnection::new(false);

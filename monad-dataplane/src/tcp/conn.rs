@@ -80,7 +80,7 @@ impl Limits {
     }
 
     pub(crate) fn is_banned(&self, ip: IpAddr) -> bool {
-        self.addrlist.banned_at(&ip).is_some()
+        self.addrlist.peer_table().is_banned(ip)
     }
 
     pub(crate) fn try_acquire(&self, ip: IpAddr) -> Result<Permit, LimitError> {
@@ -156,6 +156,8 @@ impl Drop for Permit {
 
 #[cfg(test)]
 mod limit_tests {
+    use monad_peer_discovery::peers_table::PeersTable;
+
     use super::*;
 
     #[test]
@@ -164,7 +166,10 @@ mod limit_tests {
         let second: IpAddr = "127.0.0.2".parse().unwrap();
         let trusted: IpAddr = "127.0.0.3".parse().unwrap();
         let other: IpAddr = "127.0.0.4".parse().unwrap();
-        let addrlist = Arc::new(Addrlist::new_with_trusted([trusted].into_iter()));
+        let addrlist = Arc::new(Addrlist::new_with_trusted(
+            [trusted].into_iter(),
+            Arc::new(PeersTable::<()>::default().reader()),
+        ));
         let limits = Limits::new(addrlist, 2, 1);
 
         let first_permit = limits.try_acquire(first).unwrap();
