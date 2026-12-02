@@ -19,7 +19,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroU64,
     os::fd::{AsRawFd, FromRawFd},
-    sync::mpsc as std_mpsc,
+    sync::{mpsc as std_mpsc, Arc},
     thread,
     time::Instant,
 };
@@ -27,6 +27,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use bytes::{Bytes, BytesMut};
 use futures::future::join_all;
+use monad_peer_discovery::peers_table::PeerTableReader;
 use monoio::{
     buf::{Ipv4RecvMsgParser, UserRecvMsgRingBuf},
     net::udp::UdpSocket,
@@ -153,6 +154,7 @@ pub(crate) fn spawn_tasks(
     udp_egress_rx: mpsc::Receiver<UdpMsg>,
     config: UdpTaskConfig,
     bound_addrs_tx: std_mpsc::SyncSender<Vec<(UdpSocketId, SocketAddr)>>,
+    peer_table: Arc<dyn PeerTableReader>,
     metrics: DataplaneMetrics,
 ) {
     let UdpTaskConfig {
@@ -185,6 +187,7 @@ pub(crate) fn spawn_tasks(
                 rx,
                 ingress_tx.clone(),
                 group_id,
+                peer_table.clone(),
                 metrics.clone(),
             ));
             trace!(
@@ -194,7 +197,12 @@ pub(crate) fn spawn_tasks(
                 "created multishot socket"
             );
         } else {
-            spawn(rx_single_socket(rx, ingress_tx.clone(), metrics.clone()));
+            spawn(rx_single_socket(
+                rx,
+                ingress_tx,
+                peer_table.clone(),
+                metrics.clone(),
+            ));
             trace!(?socket_id, ?socket_addr, ?actual_addr, "created socket");
         }
     }
@@ -206,6 +214,7 @@ pub(crate) fn spawn_tasks(
         let metrics = metrics.clone();
         let startup_tx = startup_tx.clone();
         let dispatch_rx = dispatch_rx.clone();
+        let peer_table = peer_table.clone();
         thread::Builder::new()
             .name(format!("monad-udp-tx-{worker}"))
             .spawn(move || {
@@ -213,7 +222,13 @@ pub(crate) fn spawn_tasks(
                     .enable_timer()
                     .build()
                     .expect("failed building UDP TX runtime")
-                    .block_on(tx_worker(sockets, dispatch_rx, metrics, startup_tx));
+                    .block_on(tx_worker(
+                        sockets,
+                        dispatch_rx,
+                        peer_table,
+                        metrics,
+                        startup_tx,
+                    ));
             })
             .expect("failed to spawn UDP TX thread");
     }
@@ -230,6 +245,7 @@ pub(crate) fn spawn_tasks(
         udp_egress_rx,
         up_bandwidth_mbps,
         pacing,
+        peer_table,
         metrics,
     ));
 }
@@ -237,6 +253,7 @@ pub(crate) fn spawn_tasks(
 async fn rx_single_socket(
     socket: UdpSocket,
     udp_ingress_tx: mpsc::Sender<RecvUdpMsg>,
+    peer_table: Arc<dyn PeerTableReader>,
     metrics: DataplaneMetrics,
 ) {
     loop {
@@ -244,13 +261,16 @@ async fn rx_single_socket(
 
         match socket.recv_from(buf).await {
             (Ok((len, src_addr)), buf) => {
-                let payload = buf.freeze();
                 metrics.udp_messages_received.inc();
                 metrics.udp_bytes_received.add(len as u64);
+                if peer_table.is_banned(src_addr.ip()) {
+                    metrics.udp_ingress_messages_dropped_banned.inc();
+                    continue;
+                }
 
                 let msg = RecvUdpMsg {
                     src_addr,
-                    payload,
+                    payload: buf.freeze(),
                     stride: len.max(1).try_into().unwrap(),
                 };
 
@@ -277,6 +297,7 @@ async fn run_multishot_stream(
     socket: &UdpSocket,
     udp_ingress_tx: &mpsc::Sender<RecvUdpMsg>,
     ring: UserRecvMsgRingBuf<Ipv4RecvMsgParser>,
+    peer_table: &dyn PeerTableReader,
     metrics: &DataplaneMetrics,
 ) -> MultishotResult<UserRecvMsgRingBuf<Ipv4RecvMsgParser>> {
     let mut multishot = socket
@@ -287,14 +308,18 @@ async fn run_multishot_stream(
     while let Some(result) = stream.next().await {
         match result {
             Ok((src_addr, buf)) => {
-                let payload = Bytes::copy_from_slice(&buf);
-                let len = payload.len();
+                let src_addr = SocketAddr::from(src_addr);
+                let len = buf.len();
                 metrics.udp_messages_received.inc();
                 metrics.udp_bytes_received.add(len as u64);
+                if peer_table.is_banned(src_addr.ip()) {
+                    metrics.udp_ingress_messages_dropped_banned.inc();
+                    continue;
+                }
 
                 let msg = RecvUdpMsg {
-                    src_addr: src_addr.into(),
-                    payload,
+                    src_addr,
+                    payload: Bytes::copy_from_slice(&buf),
                     stride: len.max(1).try_into().unwrap(),
                 };
 
@@ -328,6 +353,7 @@ async fn rx_multishot_socket(
     socket: UdpSocket,
     udp_ingress_tx: mpsc::Sender<RecvUdpMsg>,
     group_id: u16,
+    peer_table: Arc<dyn PeerTableReader>,
     metrics: DataplaneMetrics,
 ) {
     let create_ring = || {
@@ -345,12 +371,20 @@ async fn rx_multishot_socket(
                 ?err,
                 "failed to create multishot buffer ring, falling back to single-shot UDP receiver"
             );
-            return rx_single_socket(socket, udp_ingress_tx, metrics).await;
+            return rx_single_socket(socket, udp_ingress_tx, peer_table, metrics).await;
         }
     };
 
     loop {
-        match run_multishot_stream(&socket, &udp_ingress_tx, ring, &metrics).await {
+        match run_multishot_stream(
+            &socket,
+            &udp_ingress_tx,
+            ring,
+            peer_table.as_ref(),
+            &metrics,
+        )
+        .await
+        {
             MultishotResult::ReuseRing(r) => ring = r,
             MultishotResult::RecreateRing => {
                 ring = create_ring().expect("failed to recreate multishot buffer ring")
@@ -360,7 +394,16 @@ async fn rx_multishot_socket(
     }
 }
 
-fn enqueue_udp_msg(queue: &mut PacingQueue<UdpMsg>, metrics: &DataplaneMetrics, msg: UdpMsg) {
+fn enqueue_udp_msg(
+    queue: &mut PacingQueue<UdpMsg>,
+    peer_table: &dyn PeerTableReader,
+    metrics: &DataplaneMetrics,
+    msg: UdpMsg,
+) {
+    if peer_table.is_banned(msg.dst.ip()) {
+        metrics.udp_egress_messages_dropped_banned.inc();
+        return;
+    }
     let SocketAddr::V4(destination) = msg.dst else {
         metrics.udp_egress_messages_dropped.inc();
         debug!(destination = ?msg.dst, "IPv6 UDP message is not supported");
@@ -375,6 +418,7 @@ async fn tx_pacing(
     mut udp_egress_rx: mpsc::Receiver<UdpMsg>,
     up_bandwidth_mbps: u64,
     pacing_config: UdpPacingConfig,
+    peer_table: Arc<dyn PeerTableReader>,
     metrics: DataplaneMetrics,
 ) {
     let global_bytes_per_second = NonZeroU64::new(
@@ -400,7 +444,7 @@ async fn tx_pacing(
     loop {
         for _ in 0..MAX_CHANNEL_DRAIN {
             match udp_egress_rx.try_recv() {
-                Ok(msg) => enqueue_udp_msg(&mut queue, &metrics, msg),
+                Ok(msg) => enqueue_udp_msg(&mut queue, peer_table.as_ref(), &metrics, msg),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -416,7 +460,7 @@ async fn tx_pacing(
                 return;
             }
             for msg in incoming.drain(..) {
-                enqueue_udp_msg(&mut queue, &metrics, msg);
+                enqueue_udp_msg(&mut queue, peer_table.as_ref(), &metrics, msg);
             }
         }
 
@@ -429,7 +473,7 @@ async fn tx_pacing(
             select! {
                 message = udp_egress_rx.recv() => {
                     let Some(message) = message else { return };
-                    enqueue_udp_msg(&mut queue, &metrics, message);
+                    enqueue_udp_msg(&mut queue, peer_table.as_ref(), &metrics, message);
                     continue;
                 }
                 _ = sleep(delay) => {}
@@ -502,6 +546,7 @@ async fn tx_pacing(
 async fn tx_worker(
     tx_sockets: Vec<(UdpSocketId, std::net::UdpSocket)>,
     dispatch_rx: Receiver<Vec<UdpSend>>,
+    peer_table: Arc<dyn PeerTableReader>,
     metrics: DataplaneMetrics,
     startup_tx: std_mpsc::Sender<()>,
 ) {
@@ -515,9 +560,13 @@ async fn tx_worker(
     drop(startup_tx);
 
     while let Ok(dispatch) = dispatch_rx.recv().await {
-        let sends = dispatch.into_iter().map(|message| {
+        let sends = dispatch.into_iter().filter_map(|message| {
+            if peer_table.is_banned(message.dst.ip()) {
+                metrics.udp_egress_messages_dropped_banned.inc();
+                return None;
+            }
             let socket = tx_sockets.get(&message.socket_id).expect("valid socket_id");
-            socket.send_to(message.payload, message.dst)
+            Some(socket.send_to(message.payload, message.dst))
         });
         for (ret, chunk) in join_all(sends).await {
             match ret {
@@ -575,9 +624,50 @@ impl UdpSocketExt for UdpSocket {}
 mod tests {
     use std::time::Duration;
 
+    use monad_peer_discovery::peers_table::PeersTable;
     use monoio::time;
 
     use super::*;
+    use crate::UdpSocketReader;
+
+    fn empty_peer_table() -> Arc<dyn PeerTableReader> {
+        Arc::new(PeersTable::<()>::default().reader())
+    }
+
+    #[monoio::test]
+    async fn udp_ban_discards_queued_datagrams_at_delivery() {
+        let table = PeersTable::<()>::default();
+        let banned: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+        let allowed: SocketAddr = "127.0.0.2:8000".parse().unwrap();
+        let (sender, ingress_rx) = mpsc::channel(2);
+        for src_addr in [banned, allowed] {
+            assert!(sender
+                .try_send(RecvUdpMsg {
+                    src_addr,
+                    payload: Bytes::from_static(b"x"),
+                    stride: 1,
+                })
+                .is_ok());
+        }
+        let metrics = DataplaneMetrics::new();
+        let mut reader = UdpSocketReader {
+            socket_id: UdpSocketId::Raptorcast,
+            ingress_rx,
+            peer_table: Arc::new(table.reader()),
+            metrics: metrics.clone(),
+        };
+        table.ban_handle().ban(banned.ip());
+
+        let mut messages = vec![RecvUdpMsg {
+            src_addr: banned,
+            payload: Bytes::from_static(b"p"),
+            stride: 1,
+        }];
+        assert_eq!(reader.recv_many(&mut messages, 1).await, 1);
+        assert_eq!(messages[0].payload.as_ref(), b"p");
+        assert_eq!(messages[1].src_addr, allowed);
+        assert_eq!(metrics.udp_ingress_messages_dropped_banned.get(), 1);
+    }
 
     #[monoio::test(timer_enabled = true)]
     async fn pacing_waits_for_worker_queue_space_and_counts_closed_queue_drops() {
@@ -600,6 +690,7 @@ mod tests {
             receiver,
             1_000,
             UdpPacingConfig::for_global_bandwidth(1_000),
+            empty_peer_table(),
             metrics.clone(),
         ));
         assert!(pacing.as_mut().now_or_never().is_none());
@@ -631,6 +722,7 @@ mod tests {
         spawn(tx_worker(
             vec![(UdpSocketId::Raptorcast, socket)],
             dispatch_rx,
+            empty_peer_table(),
             DataplaneMetrics::new(),
             startup_tx,
         ));
@@ -654,6 +746,7 @@ mod tests {
                 peer_bandwidth_mbps: 1,
                 max_queued_bytes: 1024 * 1024,
             },
+            empty_peer_table(),
             DataplaneMetrics::new(),
         ));
         let (result, _) = time::timeout(Duration::from_secs(1), regular.recv_from(vec![0; 60_000]))
@@ -727,6 +820,7 @@ mod tests {
             rx_socket,
             ingress_tx,
             GROUP_ID,
+            empty_peer_table(),
             DataplaneMetrics::new(),
         ));
 

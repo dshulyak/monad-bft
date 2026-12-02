@@ -28,7 +28,9 @@ use monad_dataplane::{
     udp::DEFAULT_SEGMENT_SIZE,
     BroadcastMsg, DataplaneBuilder, RecvUdpMsg, TcpMsg, TcpSocketId, UdpSocketId, UnicastMsg,
 };
+use monad_peer_discovery::peers_table::{BanChange, PeerTableReader, PeersTable};
 use monad_types::UdpPriority;
+use monoio::{net::udp::UdpSocket as AsyncUdpSocket, time::timeout as io_timeout};
 use ntest::timeout;
 use rand::Rng;
 use rstest::*;
@@ -45,6 +47,68 @@ fn once_setup() {
             .with_span_events(FmtSpan::CLOSE)
             .init();
     });
+}
+
+#[monoio::test(enable_timer = true)]
+async fn udp_ban_blocks_both_directions_until_expiry() {
+    once_setup();
+    let wait = Duration::from_secs(2);
+    for multishot in [false, true] {
+        let table = PeersTable::with_ban_duration(Duration::from_secs(1));
+        let reader = table.reader();
+        let mut changes = reader.subscribe_ban_changes();
+        let mut dataplane = DataplaneBuilder::new(UP_BANDWIDTH_MBPS)
+            .with_udp_sockets([(UdpSocketId::Raptorcast, "127.0.0.1:0".parse().unwrap())])
+            .with_udp_multishot(multishot)
+            .build_with_peer_table(Some(table));
+        let mut endpoint = dataplane.udp_sockets.take(UdpSocketId::Raptorcast).unwrap();
+        let addr = endpoint.local_addr();
+        let banned = AsyncUdpSocket::bind("127.0.0.1:0").unwrap();
+        let allowed = AsyncUdpSocket::bind("127.0.0.2:0").unwrap();
+        let banned_addr = banned.local_addr().unwrap();
+        let allowed_addr = allowed.local_addr().unwrap();
+
+        for _ in 0..5 {
+            dataplane.strike(banned_addr.ip());
+        }
+        assert!(reader.is_banned(banned_addr.ip()));
+        assert_eq!(changes.try_recv(), Ok(BanChange::Banned(banned_addr.ip())));
+
+        banned.send_to(b"x", addr).await.0.unwrap();
+        allowed.send_to(b"y", addr).await.0.unwrap();
+        let received = io_timeout(wait, endpoint.recv()).await.unwrap();
+        assert_eq!(received.src_addr, allowed_addr);
+        assert_eq!(received.payload.as_ref(), b"y");
+
+        endpoint.write(banned_addr, (&b"x"[..]).into(), 1);
+        endpoint.write(allowed_addr, (&b"y"[..]).into(), 1);
+        let (received, buffer) = io_timeout(wait, allowed.recv_from(vec![0; 1]))
+            .await
+            .unwrap();
+        assert_eq!(received.unwrap(), (1, addr));
+        assert_eq!(buffer, b"y");
+        assert!(
+            io_timeout(Duration::from_millis(30), banned.recv_from(vec![0; 1]))
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            io_timeout(wait, changes.recv()).await.unwrap(),
+            Ok(BanChange::Unbanned(banned_addr.ip()))
+        );
+        banned.send_to(b"z", addr).await.0.unwrap();
+        let received = io_timeout(wait, endpoint.recv()).await.unwrap();
+        assert_eq!(received.src_addr, banned_addr);
+        assert_eq!(received.payload.as_ref(), b"z");
+
+        endpoint.write(banned_addr, (&b"z"[..]).into(), 1);
+        let (received, buffer) = io_timeout(wait, banned.recv_from(vec![0; 1]))
+            .await
+            .unwrap();
+        assert_eq!(received.unwrap(), (1, addr));
+        assert_eq!(buffer, b"z");
+    }
 }
 
 #[test]

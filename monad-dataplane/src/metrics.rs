@@ -58,6 +58,8 @@ define_metrics! {
     udp_bytes_sent => UDP_BYTES_SENT("monad.dataplane.udp.total_bytes_sent", "Total UDP payload bytes successfully sent to the network"),
     udp_receive_errors => UDP_RECEIVE_ERRORS("monad.dataplane.udp.total_receive_errors", "Total UDP socket receive errors"),
     udp_send_errors => UDP_SEND_ERRORS("monad.dataplane.udp.total_send_errors", "Total UDP socket send errors"),
+    udp_ingress_messages_dropped_banned => UDP_INGRESS_MESSAGES_DROPPED_BANNED("monad.dataplane.udp.total_ingress_messages_dropped_banned", "Total UDP datagrams discarded because the source IP was banned"),
+    udp_egress_messages_dropped_banned => UDP_EGRESS_MESSAGES_DROPPED_BANNED("monad.dataplane.udp.total_egress_messages_dropped_banned", "Total UDP sends dropped because the destination IP was banned"),
     udp_egress_messages_dropped => UDP_EGRESS_MESSAGES_DROPPED("monad.dataplane.udp.total_egress_messages_dropped", "Total UDP egress messages dropped because a dataplane queue was full"),
     udp_pacing_memory_limit_drops => UDP_PACING_MEMORY_LIMIT_DROPS("monad.dataplane.udp.pacing.total_memory_limit_drops", "Total UDP egress messages dropped because the pacing queue memory limit was reached"),
     udp_pacing_peers => UDP_PACING_PEERS("monad.dataplane.udp.pacing.current_peers", "Current number of destination peers retained by the UDP pacing queue"),

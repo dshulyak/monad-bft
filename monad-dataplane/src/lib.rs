@@ -30,9 +30,9 @@ use std::{
 use addrlist::Addrlist;
 use bytes::Bytes;
 use futures::channel::oneshot;
-use monad_peer_discovery::peers_table::{PeerTableReader, PeersTableReader};
+use monad_peer_discovery::peers_table::{BanHandle, PeerTableReader, PeersTable};
 use monad_types::UdpPriority;
-use monoio::{spawn, time::Instant, IoUringDriver, RuntimeBuilder};
+use monoio::{spawn, IoUringDriver, RuntimeBuilder};
 use tcp::{TcpConfig, TcpControl, TcpRateLimit};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::{debug, warn};
@@ -138,7 +138,6 @@ pub struct DataplaneBuilder {
     udp_pacing_config: UdpPacingConfig,
     udp_buffer_size: Option<usize>,
     tcp_config: TcpConfig,
-    ban_duration: Duration,
     udp_sockets: Vec<(UdpSocketId, SocketAddr)>,
     tcp_sockets: Vec<(TcpSocketId, SocketAddr)>,
     udp_multishot: bool,
@@ -164,7 +163,6 @@ impl DataplaneBuilder {
                 connections_limit: 10000,
                 per_ip_connections_limit: 100,
             },
-            ban_duration: Duration::from_secs(5 * 60), // 5 minutes
             udp_sockets: Vec::new(),
             tcp_sockets: Vec::new(),
             udp_multishot: true,
@@ -249,7 +247,7 @@ impl DataplaneBuilder {
     }
 
     /// Applies the peers table's IP priority at admission and rechecks affected TCP connections.
-    pub fn build_with_peer_table<K>(self, peer_table: Option<PeersTableReader<K>>) -> Dataplane
+    pub fn build_with_peer_table<K>(self, peer_table: Option<PeersTable<K>>) -> Dataplane
     where
         K: Copy + Eq + Hash + Send + Sync + 'static,
     {
@@ -259,7 +257,6 @@ impl DataplaneBuilder {
             udp_buffer_size,
             trusted_addresses: trusted,
             tcp_config,
-            ban_duration,
             udp_sockets,
             tcp_sockets,
             udp_multishot,
@@ -294,14 +291,19 @@ impl DataplaneBuilder {
         let ready = Arc::new(AtomicBool::new(false));
         let ready_clone = ready.clone();
 
-        let (banned_ips_tx, banned_ips_rx) = mpsc::unbounded_channel();
-        let peer_updates = peer_table.as_ref().map(PeersTableReader::subscribe_updates);
-        let peer_table_reader =
-            peer_table.map(|reader| Arc::new(reader) as Arc<dyn PeerTableReader>);
-        let addrlist = Arc::new(
-            Addrlist::new_with_trusted(trusted.into_iter())
-                .with_peer_table_reader(peer_table_reader),
-        );
+        let uses_peer_table_reader = peer_table.is_some();
+        let (reader, bans, peer_updates): (Arc<dyn PeerTableReader>, _, _) = match peer_table {
+            Some(table) => {
+                let reader = table.reader();
+                let updates = reader.subscribe_updates();
+                (Arc::new(reader), table.ban_handle(), Some(updates))
+            }
+            None => {
+                let table = PeersTable::<()>::default();
+                (Arc::new(table.reader()), table.ban_handle(), None)
+            }
+        };
+        let addrlist = Arc::new(Addrlist::new_with_trusted(trusted.into_iter(), reader));
         let tcp_control_map = TcpControl::new();
 
         let (tcp_bound_addrs_tx, tcp_bound_addrs_rx): (
@@ -318,6 +320,7 @@ impl DataplaneBuilder {
             .spawn({
                 let tcp_control_map = tcp_control_map.clone();
                 let addrlist = addrlist.clone();
+                let bans = bans.clone();
                 let metrics = metrics.clone();
                 move || {
                     RuntimeBuilder::<IoUringDriver>::new()
@@ -325,11 +328,7 @@ impl DataplaneBuilder {
                         .build()
                         .expect("Failed building the Runtime")
                         .block_on(async move {
-                            spawn(ban_expiry::task(
-                                addrlist.clone(),
-                                banned_ips_rx,
-                                ban_duration,
-                            ));
+                            spawn(ban_expiry::task(addrlist.peer_table().clone(), bans));
 
                             if let Some(updates) = peer_updates {
                                 spawn(
@@ -359,6 +358,7 @@ impl DataplaneBuilder {
                                     workers: udp_tx_workers,
                                 },
                                 udp_bound_addrs_tx,
+                                addrlist.peer_table().clone(),
                                 metrics,
                             );
 
@@ -392,6 +392,8 @@ impl DataplaneBuilder {
                 reader: UdpSocketReader {
                     socket_id: id,
                     ingress_rx,
+                    peer_table: addrlist.peer_table().clone(),
+                    metrics: metrics.clone(),
                 },
                 writer: UdpSocketWriter {
                     socket_id: id,
@@ -426,7 +428,8 @@ impl DataplaneBuilder {
             tcp_socket_handles.push(id, handle);
         }
 
-        let control = DataplaneControl::new(tcp_control_map, banned_ips_tx, addrlist);
+        let control =
+            DataplaneControl::new(tcp_control_map, addrlist, bans, uses_peer_table_reader);
 
         Dataplane {
             tcp_sockets: tcp_socket_handles,
@@ -449,25 +452,49 @@ pub struct Dataplane {
 pub struct UdpSocketReader {
     socket_id: UdpSocketId,
     ingress_rx: mpsc::Receiver<RecvUdpMsg>,
+    peer_table: Arc<dyn PeerTableReader>,
+    metrics: DataplaneMetrics,
 }
 
 impl UdpSocketReader {
     pub async fn recv_many(&mut self, messages: &mut Vec<RecvUdpMsg>, limit: usize) -> usize {
         assert!(limit != 0, "UDP receive batch limit must be non-zero");
-        let received = self.ingress_rx.recv_many(messages, limit).await;
-        assert!(
-            received != 0,
-            "socket {:?} ingress channel closed",
-            self.socket_id
-        );
-        received
+        let start = messages.len();
+        loop {
+            let received = self.ingress_rx.recv_many(messages, limit).await;
+            assert!(
+                received != 0,
+                "socket {:?} ingress channel closed",
+                self.socket_id
+            );
+            // A ban can arrive while a datagram is queued for the consumer.
+            let dropped = messages
+                .extract_if(start.., |message| {
+                    self.peer_table.is_banned(message.src_addr.ip())
+                })
+                .count();
+            if dropped != 0 {
+                self.metrics
+                    .udp_ingress_messages_dropped_banned
+                    .add(dropped as u64);
+            }
+            if received > dropped {
+                return received - dropped;
+            }
+        }
     }
 
     pub async fn recv(&mut self) -> RecvUdpMsg {
-        self.ingress_rx
-            .recv()
-            .await
-            .unwrap_or_else(|| panic!("socket {:?} ingress channel closed", self.socket_id))
+        loop {
+            let message =
+                self.ingress_rx.recv().await.unwrap_or_else(|| {
+                    panic!("socket {:?} ingress channel closed", self.socket_id)
+                });
+            if !self.peer_table.is_banned(message.src_addr.ip()) {
+                return message;
+            }
+            self.metrics.udp_ingress_messages_dropped_banned.inc();
+        }
     }
 }
 
@@ -740,20 +767,23 @@ pub struct DataplaneControl {
 
 struct DataplaneControlInner {
     tcp_control_map: TcpControl,
-    notify_ban_expiry: mpsc::UnboundedSender<(IpAddr, Instant)>,
     addrlist: Arc<Addrlist>,
+    bans: BanHandle,
+    uses_peer_table_reader: bool,
 }
 
 impl DataplaneControl {
     fn new(
         tcp_control_map: TcpControl,
-        notify_ban_expiry: mpsc::UnboundedSender<(IpAddr, Instant)>,
         addrlist: Arc<Addrlist>,
+        bans: BanHandle,
+        uses_peer_table_reader: bool,
     ) -> Self {
         let inner = DataplaneControlInner {
             tcp_control_map,
-            notify_ban_expiry,
             addrlist,
+            bans,
+            uses_peer_table_reader,
         };
         Self {
             inner: Arc::new(inner),
@@ -766,7 +796,7 @@ impl DataplaneControl {
     }
 
     pub fn uses_peer_table_reader(&self) -> bool {
-        self.inner.addrlist.uses_peer_table_reader()
+        self.inner.uses_peer_table_reader
     }
 
     /// remove_trusted removes ip address from trusted list.
@@ -789,12 +819,14 @@ impl DataplaneControl {
             .disconnect_revoked(&self.inner.addrlist);
     }
 
-    /// ban ip address. ban duration is specified in dataplane config.
+    /// Applies a ban immediately or renews an existing ban.
     pub fn ban(&self, ip: IpAddr) {
-        let now = Instant::now();
-        self.inner.addrlist.ban(&ip, now);
-        self.inner.notify_ban_expiry.send((ip, now)).unwrap();
-        self.disconnect_ip(ip);
+        self.inner.bans.ban(ip);
+    }
+
+    /// Reports a strike for the IP. The fifth strike triggers a ban.
+    pub fn strike(&self, ip: IpAddr) {
+        self.inner.bans.strike(ip);
     }
 
     /// disconnect all connections from specified ip address.
@@ -920,6 +952,10 @@ impl Dataplane {
 
     pub fn ban(&self, ip: IpAddr) {
         self.control.ban(ip);
+    }
+
+    pub fn strike(&self, ip: IpAddr) {
+        self.control.strike(ip);
     }
 
     pub fn disconnect_ip(&self, ip: IpAddr) {

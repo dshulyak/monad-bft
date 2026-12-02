@@ -14,14 +14,13 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::HashMap,
-    fmt::Display,
+    collections::HashSet,
+    fmt::{Display, Formatter, Result},
     net::IpAddr,
     sync::{Arc, Mutex},
 };
 
 use monad_peer_discovery::peers_table::PeerTableReader;
-use monoio::time::Instant;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Status {
@@ -31,7 +30,7 @@ pub(crate) enum Status {
 }
 
 impl Display for Status {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
             Status::Banned => write!(f, "banned"),
             Status::Trusted => write!(f, "trusted"),
@@ -40,148 +39,42 @@ impl Display for Status {
     }
 }
 
-#[derive(Debug, Clone)]
-struct AddrEntry {
-    trusted: bool,
-    banned_at: Option<Instant>,
-}
-
-impl AddrEntry {
-    fn new_trusted() -> Self {
-        Self {
-            trusted: true,
-            banned_at: None,
-        }
-    }
-
-    fn new_banned_at(timestamp: Instant) -> Self {
-        Self {
-            trusted: false,
-            banned_at: Some(timestamp),
-        }
-    }
-
-    fn ban_at(&mut self, timestamp: Instant) {
-        self.banned_at = Some(timestamp);
-    }
-
-    fn unban(&mut self) {
-        self.banned_at = None;
-    }
-
-    fn set_trusted(&mut self, trusted: bool) {
-        self.trusted = trusted;
-    }
-
-    fn is_banned(&self) -> bool {
-        self.banned_at.is_some()
-    }
-
-    fn is_trusted(&self) -> bool {
-        self.trusted
-    }
-}
-
-#[derive(Debug)]
-struct Entries(HashMap<IpAddr, AddrEntry>);
-
-#[derive(Clone)]
 pub(crate) struct Addrlist {
-    entries: Arc<Mutex<Entries>>,
-    peer_table_reader: Option<Arc<dyn PeerTableReader>>,
-}
-
-impl Entries {
-    fn new() -> Self {
-        Self(HashMap::new())
-    }
-
-    fn add_trusted(&mut self, addr: &IpAddr) {
-        self.0
-            .entry(*addr)
-            .and_modify(|e| e.set_trusted(true))
-            .or_insert_with(AddrEntry::new_trusted);
-    }
-
-    fn remove_trusted(&mut self, addr: &IpAddr) {
-        if let Some(entry) = self.0.get_mut(addr) {
-            entry.set_trusted(false);
-        }
-
-        match self.status(addr) {
-            Status::Unknown => {
-                self.0.remove(addr);
-            }
-            Status::Banned => {}
-            Status::Trusted => {}
-        }
-    }
-
-    fn ban(&mut self, addr: &IpAddr, timestamp: Instant) {
-        self.0
-            .entry(*addr)
-            .and_modify(|e| e.ban_at(timestamp))
-            .or_insert_with(|| AddrEntry::new_banned_at(timestamp));
-    }
-
-    fn unban(&mut self, addr: &IpAddr) {
-        if let Some(entry) = self.0.get_mut(addr) {
-            entry.unban();
-            if !entry.is_trusted() {
-                self.0.remove(addr);
-            }
-        }
-    }
-
-    fn banned_at(&self, addr: &IpAddr) -> Option<Instant> {
-        self.0.get(addr).and_then(|entry| entry.banned_at)
-    }
-
-    fn status(&self, addr: &IpAddr) -> Status {
-        match self.0.get(addr) {
-            Some(entry) if entry.is_banned() => Status::Banned,
-            Some(entry) if entry.is_trusted() => Status::Trusted,
-            _ => Status::Unknown,
-        }
-    }
+    trusted: Mutex<HashSet<IpAddr>>,
+    peer_table: Arc<dyn PeerTableReader>,
 }
 
 impl Addrlist {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self {
-            entries: Arc::new(Mutex::new(Entries::new())),
-            peer_table_reader: None,
-        }
+        use monad_peer_discovery::peers_table::PeersTable;
+
+        Self::new_with_trusted(
+            [].into_iter(),
+            Arc::new(PeersTable::<()>::default().reader()),
+        )
     }
 
-    pub(crate) fn new_with_trusted(trusted: impl Iterator<Item = IpAddr>) -> Self {
-        let addrlist = Self::new();
-        for ip in trusted {
-            addrlist.add_trusted(&ip);
-        }
-        addrlist
-    }
-
-    pub(crate) fn with_peer_table_reader(
-        mut self,
-        reader: Option<Arc<dyn PeerTableReader>>,
+    pub(crate) fn new_with_trusted(
+        trusted: impl Iterator<Item = IpAddr>,
+        peer_table: Arc<dyn PeerTableReader>,
     ) -> Self {
-        self.peer_table_reader = reader;
-        self
+        Self {
+            trusted: Mutex::new(trusted.collect()),
+            peer_table,
+        }
     }
 
-    pub(crate) fn uses_peer_table_reader(&self) -> bool {
-        self.peer_table_reader.is_some()
+    pub(crate) fn peer_table(&self) -> &Arc<dyn PeerTableReader> {
+        &self.peer_table
     }
 
     pub(crate) fn add_trusted(&self, addr: &IpAddr) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.add_trusted(addr);
+        self.trusted.lock().unwrap().insert(*addr);
     }
 
     pub(crate) fn remove_trusted(&self, addr: &IpAddr) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.remove_trusted(addr);
+        self.trusted.lock().unwrap().remove(addr);
     }
 
     pub(crate) fn update_trusted(
@@ -189,49 +82,31 @@ impl Addrlist {
         added: impl Iterator<Item = IpAddr>,
         removed: impl Iterator<Item = IpAddr>,
     ) {
-        let mut entries = self.entries.lock().unwrap();
-
+        let mut trusted = self.trusted.lock().unwrap();
         for addr in removed {
-            entries.remove_trusted(&addr);
+            trusted.remove(&addr);
         }
-
-        for addr in added {
-            entries.add_trusted(&addr);
-        }
-    }
-
-    pub(crate) fn ban(&self, addr: &IpAddr, timestamp: Instant) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.ban(addr, timestamp);
-    }
-
-    pub(crate) fn unban(&self, addr: &IpAddr) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.unban(addr);
-    }
-
-    pub(crate) fn banned_at(&self, addr: &IpAddr) -> Option<Instant> {
-        self.entries.lock().unwrap().banned_at(addr)
+        trusted.extend(added);
     }
 
     pub(crate) fn status(&self, addr: &IpAddr) -> Status {
-        let status = self.entries.lock().unwrap().status(addr);
-        if status == Status::Unknown
-            && self
-                .peer_table_reader
-                .as_ref()
-                .is_some_and(|reader| reader.is_prioritized_ip(*addr))
+        if self.peer_table.is_banned(*addr) {
+            Status::Banned
+        } else if self.trusted.lock().unwrap().contains(addr)
+            || self.peer_table.is_prioritized_ip(*addr)
         {
-            return Status::Trusted;
+            Status::Trusted
+        } else {
+            Status::Unknown
         }
-        status
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{net::Ipv4Addr, time::Duration};
 
+    use monad_peer_discovery::peers_table::{BanHandle, PeersTable};
     use rstest::*;
 
     use super::*;
@@ -242,19 +117,29 @@ mod tests {
     }
 
     #[fixture]
+    fn with_bans() -> (Addrlist, BanHandle) {
+        let table = PeersTable::with_ban_duration(Duration::ZERO);
+        (
+            Addrlist::new_with_trusted([].into_iter(), Arc::new(table.reader())),
+            table.ban_handle(),
+        )
+    }
+
+    #[fixture]
     fn ipv4_addr() -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
     }
 
     #[rstest]
     #[case::ipv4_banned(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))]
-    fn test_add_and_remove_banned(addrlist: Addrlist, #[case] addr: IpAddr) {
+    fn test_add_and_remove_banned(with_bans: (Addrlist, BanHandle), #[case] addr: IpAddr) {
+        let (addrlist, bans) = with_bans;
         assert!(matches!(addrlist.status(&addr), Status::Unknown));
 
-        addrlist.ban(&addr, Instant::now());
+        bans.ban(addr);
         assert!(matches!(addrlist.status(&addr), Status::Banned));
 
-        addrlist.unban(&addr);
+        bans.unban(addr);
         assert!(matches!(addrlist.status(&addr), Status::Unknown));
     }
 
@@ -272,13 +157,14 @@ mod tests {
 
     #[rstest]
     #[case::ipv4_precedence(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)))]
-    fn test_banned_precedence_over_trusted(addrlist: Addrlist, #[case] addr: IpAddr) {
+    fn test_banned_precedence_over_trusted(with_bans: (Addrlist, BanHandle), #[case] addr: IpAddr) {
+        let (addrlist, bans) = with_bans;
         addrlist.add_trusted(&addr);
-        addrlist.ban(&addr, Instant::now());
+        bans.ban(addr);
 
         assert!(matches!(addrlist.status(&addr), Status::Banned));
 
-        addrlist.unban(&addr);
+        bans.unban(addr);
         assert!(matches!(addrlist.status(&addr), Status::Trusted));
     }
 
@@ -289,42 +175,27 @@ mod tests {
     }
 
     #[rstest]
-    fn test_multiple_operations(addrlist: Addrlist) {
+    fn test_multiple_operations(with_bans: (Addrlist, BanHandle)) {
+        let (addrlist, bans) = with_bans;
         let addr1 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
         let addr2 = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
         let addr3 = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
 
-        let ban_time = Instant::now();
-        addrlist.ban(&addr1, ban_time);
+        bans.ban(addr1);
         addrlist.add_trusted(&addr2);
 
         assert!(matches!(addrlist.status(&addr1), Status::Banned));
         assert!(matches!(addrlist.status(&addr2), Status::Trusted));
         assert!(matches!(addrlist.status(&addr3), Status::Unknown));
 
-        addrlist.ban(&addr2, ban_time);
+        bans.ban(addr2);
         assert!(matches!(addrlist.status(&addr2), Status::Banned));
     }
 
     #[rstest]
     fn test_remove_nonexistent_addresses(addrlist: Addrlist, ipv4_addr: IpAddr) {
-        addrlist.unban(&ipv4_addr);
         addrlist.remove_trusted(&ipv4_addr);
 
         assert!(matches!(addrlist.status(&ipv4_addr), Status::Unknown));
-    }
-
-    #[rstest]
-    fn test_banned_at(addrlist: Addrlist, ipv4_addr: IpAddr) {
-        assert!(addrlist.banned_at(&ipv4_addr).is_none());
-
-        let ban_timestamp = Instant::now();
-        addrlist.ban(&ipv4_addr, ban_timestamp);
-        let banned_time = addrlist.banned_at(&ipv4_addr);
-        assert!(banned_time.is_some());
-        assert_eq!(banned_time.unwrap(), ban_timestamp);
-
-        addrlist.unban(&ipv4_addr);
-        assert!(addrlist.banned_at(&ipv4_addr).is_none());
     }
 }

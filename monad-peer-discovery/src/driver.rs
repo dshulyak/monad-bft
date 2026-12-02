@@ -30,7 +30,7 @@ use tokio_util::time::{DelayQueue, delay_queue::Key};
 use crate::{
     MonadNameRecord, PeerDiscoveryAlgo, PeerDiscoveryAlgoBuilder, PeerDiscoveryCommand,
     PeerDiscoveryEvent, PeerDiscoveryMessage, PeerDiscoveryTimerCommand, TimerKind,
-    peers_table::PeersTableReader,
+    peers_table::{PeersTable, PeersTableReader},
 };
 
 pub enum PeerDiscoveryEmit<ST: CertificateSignatureRecoverable> {
@@ -276,6 +276,12 @@ impl<PD: PeerDiscoveryAlgo> PeerDiscoveryDriver<PD> {
     pub fn peers_table(
         &self,
     ) -> Option<PeersTableReader<CertificateSignaturePubKey<PD::SignatureType>>> {
+        self.shared_peers_table().map(|table| table.reader())
+    }
+
+    pub fn shared_peers_table(
+        &self,
+    ) -> Option<PeersTable<CertificateSignaturePubKey<PD::SignatureType>>> {
         self.pd.peers_table()
     }
 
