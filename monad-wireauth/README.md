@@ -22,12 +22,13 @@ session management layer:
 
 high-level api with dos protection:
 
-the filter operates using two global handshake rate limits plus transport and pending session caps:
+The handshake filter applies separate global limits to cookie-verified and
+unverified handshakes, along with transport and pending session caps.
 
 | condition | action |
 |-----------|--------|
-| cookie invalid and handshakes >= `handshake_cookie_unverified_rate_limit` | send cookie reply |
-| cookie valid and handshakes >= `handshake_cookie_verified_rate_limit` | drop request |
+| cookie invalid and global unverified budget exhausted | send cookie reply |
+| cookie valid and global verified budget exhausted | drop request |
 | cookie valid and the same ip has exhausted its handshake token bucket | drop request |
 | transport capacity exhausted and no validator keys are prioritized | drop request |
 | ordinary capacity exhausted and a validator could qualify, without a valid cookie | send cookie reply |
@@ -183,13 +184,14 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `rekey_interval` | Duration | 6h | time before initiating new handshake to rotate keys |
 | `rekey_jitter` | Duration | 60s | randomization to avoid synchronized rekey storms |
 | `max_session_duration` | Duration | 6h5m | absolute session lifetime regardless of activity (forces rekey) |
-| `handshake_cookie_unverified_rate_limit` | u64 | 500 | max handshake initiations per second without a valid cookie |
-| `handshake_cookie_verified_rate_limit` | u64 | 1000 | max handshake initiations per second with a valid cookie |
-| `handshake_rate_reset_interval` | Duration | 1s | window for handshake rate limiting |
-| `connect_rate_limit` | u64 | 300 | max outbound connect attempts per second (dos protection) |
-| `connect_rate_reset_interval` | Duration | 1s | window for outbound connect rate limiting |
+| `handshake_cookie_unverified_rate_limit` | u64 | 500 | handshake quota per period and maximum burst without a valid cookie |
+| `handshake_cookie_verified_rate_limit` | u64 | 1000 | handshake quota per window and maximum burst with a valid cookie |
+| `handshake_rate_reset_interval` | Duration | 1s | window for both global inbound handshake quotas |
+| `connect_rate_limit` | u64 | 300 | maximum outbound connect attempts per reset interval |
+| `connect_rate_reset_interval` | Duration | 1s | fixed window for outbound connect rate limiting |
 | `cookie_refresh_duration` | Duration | 120s | cookie validity period (responder rotates cookie key) |
-| `ip_rate_limit_window` | Duration | 10s | time to replenish one cookie-valid handshake token per ip; zero disables the limit |
+| `ip_rate_limit` | NonZeroU32 | 1 | per-IP cookie-verified handshake quota per window |
+| `ip_rate_limit_window` | Duration | 10s | per-IP cookie-verified handshake window. Zero disables the limit. |
 | `ip_rate_limit_burst` | NonZeroU32 | 4 | maximum cookie-valid handshake tokens per ip, initially available in full |
 | `ip_history_capacity` | usize | 1000000 | lru cache size for tracking recent verified handshake requests per ip |
 | `total_transport_sessions` | usize | 40000 | hard limit for established transports, including validator capacity |

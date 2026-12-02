@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::net::Ipv4Addr;
+use std::{
+    net::Ipv4Addr,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use monad_types::DEFAULT_MTU;
 use serde::Deserialize;
@@ -57,6 +60,30 @@ pub struct NodeNetworkConfig {
 
     #[serde(default = "default_tcp_rate_limit_burst")]
     pub tcp_rate_limit_burst: u32,
+
+    /// Cookie-unverified WireAuth handshake quota and burst per UDP socket.
+    #[serde(default = "default_udp_unverified_handshake_budget")]
+    pub udp_unverified_handshake_budget: u64,
+
+    /// Cookie-verified WireAuth handshake quota and burst per UDP socket.
+    #[serde(default = "default_udp_verified_handshake_budget")]
+    pub udp_verified_handshake_budget: u64,
+
+    /// Window for both global WireAuth handshake quotas in milliseconds.
+    #[serde(default = "default_udp_handshake_rate_window_ms")]
+    pub udp_handshake_rate_window_ms: NonZeroU64,
+
+    /// Cookie-verified WireAuth handshake quota per remote IP per window.
+    #[serde(default = "default_udp_per_ip_handshake_limit")]
+    pub udp_per_ip_handshake_limit: NonZeroU32,
+
+    /// Cookie-verified WireAuth handshake burst per remote IP.
+    #[serde(default = "default_udp_per_ip_handshake_burst")]
+    pub udp_per_ip_handshake_burst: NonZeroU32,
+
+    /// Per-IP WireAuth handshake window in milliseconds. Zero disables the per-IP limit.
+    #[serde(default = "default_udp_per_ip_handshake_window_ms")]
+    pub udp_per_ip_handshake_window_ms: u64,
 
     #[serde(default = "default_signature_verifications_per_second")]
     pub signature_verifications_per_second: u32,
@@ -106,6 +133,30 @@ fn default_tcp_rate_limit_burst() -> u32 {
     200
 }
 
+fn default_udp_unverified_handshake_budget() -> u64 {
+    500
+}
+
+fn default_udp_verified_handshake_budget() -> u64 {
+    1_000
+}
+
+fn default_udp_handshake_rate_window_ms() -> NonZeroU64 {
+    NonZeroU64::new(1_000).unwrap()
+}
+
+fn default_udp_per_ip_handshake_limit() -> NonZeroU32 {
+    NonZeroU32::MIN
+}
+
+fn default_udp_per_ip_handshake_burst() -> NonZeroU32 {
+    NonZeroU32::new(4).unwrap()
+}
+
+fn default_udp_per_ip_handshake_window_ms() -> u64 {
+    10_000
+}
+
 fn default_signature_verifications_per_second() -> u32 {
     4_000
 }
@@ -146,5 +197,34 @@ mod tests {
         let config = parse("max_mbps = 2000\npeer_max_mbps = 500\nudp_tx_workers = 8");
         assert_eq!((config.max_mbps, config.peer_max_mbps), (2_000, 500));
         assert_eq!(config.udp_tx_workers, 8);
+    }
+
+    #[test]
+    fn udp_handshake_limits_are_configurable() {
+        let defaults = parse("max_mbps = 2000");
+        assert_eq!(defaults.udp_unverified_handshake_budget, 500);
+        assert_eq!(defaults.udp_verified_handshake_budget, 1_000);
+        assert_eq!(defaults.udp_handshake_rate_window_ms.get(), 1_000);
+        assert_eq!(defaults.udp_per_ip_handshake_limit.get(), 1);
+        assert_eq!(defaults.udp_per_ip_handshake_burst.get(), 4);
+        assert_eq!(defaults.udp_per_ip_handshake_window_ms, 10_000);
+
+        let config = parse(
+            r#"
+            max_mbps = 2000
+            udp_unverified_handshake_budget = 250
+            udp_verified_handshake_budget = 1500
+            udp_handshake_rate_window_ms = 2000
+            udp_per_ip_handshake_limit = 3
+            udp_per_ip_handshake_burst = 2
+            udp_per_ip_handshake_window_ms = 20000
+            "#,
+        );
+        assert_eq!(config.udp_unverified_handshake_budget, 250);
+        assert_eq!(config.udp_verified_handshake_budget, 1_500);
+        assert_eq!(config.udp_handshake_rate_window_ms.get(), 2_000);
+        assert_eq!(config.udp_per_ip_handshake_limit.get(), 3);
+        assert_eq!(config.udp_per_ip_handshake_burst.get(), 2);
+        assert_eq!(config.udp_per_ip_handshake_window_ms, 20_000);
     }
 }

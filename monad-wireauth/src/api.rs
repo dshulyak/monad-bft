@@ -76,17 +76,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             config.cookie_refresh_duration,
         );
 
-        let filter = Filter::new(
-            metric_names,
-            config.handshake_cookie_unverified_rate_limit,
-            config.handshake_cookie_verified_rate_limit,
-            config.handshake_rate_reset_interval,
-            config.ip_rate_limit_window,
-            config.ip_rate_limit_burst,
-            config.ip_history_capacity,
-            config.total_transport_sessions,
-            config.max_pending_accepted_sessions,
-        );
+        let filter = Filter::new(metric_names, &config);
         let local_serialized_public = CompressedPublicKey::from(&local_static_public);
         debug!(local_public_key=?local_serialized_public, "initialized manager");
         Self {
@@ -140,22 +130,13 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             .set(self.packet_queue.len() as u64);
     }
 
-    /// Returns the next deadline.
+    /// Returns the next session timer deadline, if any.
     #[instrument(level = Level::TRACE, skip(self), fields(local_public_key = ?self.local_serialized_public))]
     pub fn next_deadline(&self) -> Option<Instant> {
-        let session_deadline = self.timers.iter().next().map(|&(deadline, _)| deadline);
-
-        let filter_deadline = self.filter.next_reset_time();
-
-        let deadline = match session_deadline {
-            Some(sd) => sd.min(filter_deadline),
-            None => filter_deadline,
-        };
-
-        Some(
+        self.timers.first().map(|&(deadline, _)| {
             self.context
-                .convert_duration_since_start_to_deadline(deadline),
-        )
+                .convert_duration_since_start_to_deadline(deadline)
+        })
     }
 
     fn insert_timer(&mut self, timer: Duration, session_id: SessionIndex) {
@@ -180,7 +161,6 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         self.metrics.gauge(self.metric_names.api_tick).inc();
         let duration_since_start = self.context.duration_since_start();
 
-        self.filter.tick(duration_since_start);
         let max_expired_timers_per_tick = self.config.max_expired_timers_per_tick;
 
         let has_expired_timer = self
@@ -1143,7 +1123,7 @@ mod tests {
 
         // Start with a full cache, so this tests eviction pressure rather than unused
         // space. Only this historical-cache fixture bypasses the API. All handshakes,
-        // cookie deliveries, rate-limit resets and the honest retry below use the API.
+        // cookie deliveries and the honest retry below use the API.
         // Share only immutable attacker identities across cases to avoid regenerating
         // hundreds of thousands of keys. Each case has independent API/cache state.
         static ATTACKERS: std::sync::OnceLock<Vec<monad_secp::KeyPair>> =
@@ -1161,9 +1141,7 @@ mod tests {
             api.state.store_cookie(public, [0; 16]);
         }
 
-        // Obtain the honest cookie from a real peer that requires cookies. Begin just
-        // before a rate-limit reset to exercise the extra boundary burst in 10 seconds.
-        context.advance_time(Duration::from_millis(900));
+        // Obtain the honest cookie from a real peer that requires cookies.
         let honest_context = TestContext::new();
         let honest_key = monad_secp::KeyPair::generate(&mut rng);
         let honest_public = honest_key.pubkey();
@@ -1193,14 +1171,12 @@ mod tests {
         let mut replay_deliveries = 0;
         let mut saved_replies = Vec::new();
         let mut attempted_peers = 0;
-        let batch_size = attackers.len().div_ceil(11);
+        // Space batches so the unsafe 30,000/sec configurations can admit a full
+        // batch while all ten batches finish before the honest retry.
+        let batch_size = attackers.len().div_ceil(10);
         for (batch, peers) in attackers.chunks(batch_size).enumerate() {
             if batch > 0 {
-                context.advance_time(if batch == 1 {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_secs(1)
-                });
+                context.advance_time(Duration::from_secs(1));
                 api.tick();
                 assert!(
                     api.next_packet().is_none(),
@@ -1302,7 +1278,7 @@ mod tests {
 
         // Do not look up the honest cookie while flooding: that would refresh its
         // recency and mask eviction. Check the actual retry packet at exactly 10s.
-        context.advance_time(Duration::from_millis(900));
+        context.advance_time(Duration::from_secs(1));
         honest_context.advance_time(config.session_timeout);
         assert_eq!(
             context.duration_since_start() - cookie_received_at,
@@ -1328,10 +1304,6 @@ mod tests {
         }
         assert_eq!(response_bytes[0], TYPE_HANDSHAKE_RESPONSE);
         let response = <&HandshakeResponse>::try_from(response_bytes.as_ref()).unwrap();
-        // The attack may have exhausted the local unverified budget; use its next
-        // reset to complete the handshake without another cookie round trip.
-        context.advance_time(Duration::from_millis(100));
-        api.tick();
         dispatch(&mut api, response, honest_addr);
         assert!(api.is_connected_public_key(&honest_public));
     }

@@ -895,7 +895,6 @@ mod tests {
 
         let local_keypair = keypair(1);
         let config = Config {
-            handshake_rate_reset_interval: Duration::from_millis(10),
             initiation_timeout: Duration::from_millis(4),
             session_timeout_jitter: Duration::ZERO,
             ..Default::default()
@@ -912,10 +911,8 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(11)).await;
 
-        assert_eq!(poll!(pin!(handle.timer())), Poll::Ready(()));
         assert_eq!(poll!(pin!(handle.timer())), Poll::Pending);
 
-        // this ensures that timer is updated with a shorter deadline
         let remote_keypair = keypair(2);
         let remote_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 19004));
         handle

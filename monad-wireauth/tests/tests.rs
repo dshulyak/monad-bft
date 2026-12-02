@@ -17,7 +17,8 @@ use std::{collections::HashSet, convert::TryFrom, net::SocketAddr, time::Duratio
 
 use monad_wireauth::{
     messages::{DataPacketHeader, HandshakeInitiation, HandshakeResponse, Packet},
-    Config, Context, TestContext, API, DEFAULT_METRICS, DEFAULT_RETRY_ATTEMPTS, RETRY_ALWAYS,
+    Config, Context, Error, TestContext, API, DEFAULT_METRICS, DEFAULT_RETRY_ATTEMPTS,
+    RETRY_ALWAYS,
 };
 use secp256k1::rand::rng;
 use tracing_subscriber::EnvFilter;
@@ -362,34 +363,28 @@ fn test_connect_rate_limit() {
     let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
 
     let config = Config {
-        connect_rate_limit: 2,
-        connect_rate_reset_interval: Duration::from_secs(60),
+        connect_rate_limit: 3,
         ..Config::default()
     };
 
     let context = TestContext::new();
-    let context_clone = context.clone();
-    let mut peer1 = API::new(DEFAULT_METRICS, config, keypair1, context);
+    let mut peer1 = API::new(DEFAULT_METRICS, config, keypair1, context.clone());
+    let mut connect = || peer1.connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS);
 
-    peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
-    peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
+    context.advance_time(Duration::from_millis(900));
+    for _ in 0..3 {
+        connect().unwrap();
+    }
+    assert!(matches!(connect(), Err(Error::ConnectRateLimited { .. })));
 
-    let err = peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        monad_wireauth::Error::ConnectRateLimited { .. }
-    ));
-
-    context_clone.advance_time(Duration::from_secs(60));
-    peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
+    context.advance_time(Duration::from_millis(99));
+    assert!(matches!(connect(), Err(Error::ConnectRateLimited { .. })));
+    context.advance_time(Duration::from_millis(1));
+    for _ in 0..3 {
+        connect().unwrap();
+    }
+    context.advance_time(Duration::from_millis(500));
+    assert!(matches!(connect(), Err(Error::ConnectRateLimited { .. })));
 }
 
 #[test]
@@ -529,15 +524,11 @@ fn test_filter_drop_rate_limit() {
 #[test]
 fn test_next_deadline() {
     init_tracing();
-    let (mut peer1, _, peer1_ctx, config) = create_manager();
+    let (mut peer1, _, peer1_ctx, _) = create_manager();
     let (_, peer2_pubkey, _, _) = create_manager();
     let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
 
-    // 1. create manager and verify initial filter reset deadline
-    let initial_deadline = peer1.next_deadline();
-    let expected_filter_deadline =
-        peer1_ctx.convert_duration_since_start_to_deadline(config.handshake_rate_reset_interval);
-    assert_eq!(initial_deadline, Some(expected_filter_deadline));
+    assert_eq!(peer1.next_deadline(), None);
 
     // 2. initiate connection and verify session deadline is set
     peer1
@@ -569,30 +560,7 @@ fn test_next_deadline() {
 }
 
 #[test]
-fn test_next_deadline_includes_filter_reset() {
-    init_tracing();
-    let mut rng = rng();
-    // 1. create manager with custom filter reset interval (5 seconds)
-    let filter_reset_interval = Duration::from_secs(5);
-    let config = Config {
-        handshake_rate_reset_interval: filter_reset_interval,
-        ..Config::default()
-    };
-
-    let peer_keypair = monad_secp::KeyPair::generate(&mut rng);
-    let peer_ctx = TestContext::new();
-    let peer = API::new(DEFAULT_METRICS, config, peer_keypair, peer_ctx.clone());
-
-    // 2. verify next_deadline returns filter reset deadline
-    let deadline = peer.next_deadline();
-    assert!(deadline.is_some());
-    let expected_deadline =
-        peer_ctx.convert_duration_since_start_to_deadline(filter_reset_interval);
-    assert_eq!(deadline.unwrap(), expected_deadline);
-}
-
-#[test]
-fn test_next_deadline_returns_minimum_of_session_and_filter() {
+fn test_next_deadline_returns_session_keepalive() {
     init_tracing();
     let mut rng = rng();
     let config = Config::default();
