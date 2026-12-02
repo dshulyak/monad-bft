@@ -563,6 +563,8 @@ pub struct Stake(
     pub U256,
 );
 
+pub mod peer_priority;
+
 /// Preserve integer encodings where possible, using strings above TOML's signed integer limit.
 pub mod serde_u64 {
     use serde::{Deserialize, Deserializer, Serializer};

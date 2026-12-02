@@ -12,10 +12,13 @@ monad-types = { workspace = true }
 
 alloy-rlp = { workspace = true }
 arrayvec = { workspace = true }
+dashmap = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["time"] }
 toml = { workspace = true }
 tracing = { workspace = true }

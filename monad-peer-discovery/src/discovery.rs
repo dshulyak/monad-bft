@@ -39,6 +39,7 @@ use crate::{
     TimerKind,
     ipv4_validation::{IpCheckError, validate_socket_ipv4_address},
     message::MAX_PEER_IN_RESPONSE,
+    peers_table::{PeerInfo, PeerRole, PeerRoles, PeersTable, PeersTableReader},
 };
 
 type RateLimiter<C> = governor::RateLimiter<
@@ -262,6 +263,7 @@ pub struct PeerDiscovery<
     pub pinned_full_nodes: BTreeSet<NodeId<CertificateSignaturePubKey<ST>>>,
     // mapping of node IDs to their corresponding name records
     pub routing_info: BTreeMap<NodeId<CertificateSignaturePubKey<ST>>, MonadNameRecord<ST>>,
+    peers_table: PeersTable<CertificateSignaturePubKey<ST>>,
     // mapping of node IDs to their participation info, used to track participation in raptorcast
     pub participation_info:
         BTreeMap<NodeId<CertificateSignaturePubKey<ST>>, SecondaryRaptorcastInfo>,
@@ -381,6 +383,7 @@ impl<ST: CertificateSignatureRecoverable> PeerDiscoveryAlgoBuilder for PeerDisco
             prioritized_full_nodes: self.prioritized_full_nodes,
             pinned_full_nodes: self.pinned_full_nodes,
             routing_info: Default::default(),
+            peers_table: PeersTable::default(),
             participation_info: Default::default(),
             pending_queue: Default::default(),
             socket_to_id: Default::default(),
@@ -423,12 +426,54 @@ impl<ST: CertificateSignatureRecoverable> PeerDiscoveryAlgoBuilder for PeerDisco
         cmds.extend(state.read_peers_from_file());
 
         cmds.extend(state.refresh());
+        state.publish_peer_membership();
 
         (state, cmds)
     }
 }
 
 impl<ST: CertificateSignatureRecoverable, C: governor::clock::Clock> PeerDiscovery<ST, C> {
+    fn peer_info(&self, id: &NodeId<CertificateSignaturePubKey<ST>>) -> PeerInfo {
+        let mut roles = PeerRoles::default();
+        for (role, member) in [
+            (PeerRole::Validator, self.check_current_epoch_validator(id)),
+            (PeerRole::NextValidator, self.check_next_epoch_validator(id)),
+            (
+                PeerRole::Bootnode,
+                self.initial_bootstrap_peers.contains(id),
+            ),
+            (PeerRole::Pinned, self.pinned_full_nodes.contains(id)),
+        ] {
+            if member {
+                roles.insert(role);
+            }
+        }
+        PeerInfo {
+            roles,
+            name_record: self
+                .routing_info
+                .get(id)
+                .map(|record| record.name_record.clone()),
+        }
+    }
+
+    fn publish_peer_membership(&mut self) {
+        let validators = [self.current_epoch, self.current_epoch + Epoch(1)]
+            .into_iter()
+            .filter_map(|epoch| self.epoch_validators.get(&epoch))
+            .flatten();
+        let peers = self
+            .routing_info
+            .keys()
+            .chain(validators)
+            .chain(&self.initial_bootstrap_peers)
+            .chain(&self.pinned_full_nodes)
+            .filter(|id| **id != self.self_id)
+            .map(|id| (id.pubkey(), self.peer_info(id)))
+            .collect();
+        self.peers_table.replace(peers);
+    }
+
     // schedule for ping timeout
     fn schedule_ping_timeout(
         &self,
@@ -611,6 +656,13 @@ impl<ST: CertificateSignatureRecoverable, C: governor::clock::Clock> PeerDiscove
         let mut cmds = Vec::new();
 
         let old_name_record = self.routing_info.insert(peer, name_record.clone());
+        if old_name_record
+            .as_ref()
+            .is_none_or(|record| record.name_record != name_record.name_record)
+        {
+            let info = self.peer_info(&peer);
+            self.peers_table.set_peer(peer.pubkey(), info);
+        }
         self.participation_info
             .entry(peer)
             .and_modify(|info| {
@@ -890,6 +942,10 @@ where
     C: governor::clock::Clock,
 {
     type SignatureType = ST;
+
+    fn peers_table(&self) -> Option<PeersTableReader<CertificateSignaturePubKey<ST>>> {
+        Some(self.peers_table.reader())
+    }
 
     fn send_ping(
         &mut self,
@@ -1535,6 +1591,7 @@ where
 
         self.metrics.gauge(GAUGE_PEER_DISC_REFRESH).inc();
         let mut cmds = Vec::new();
+        let previous_peer_count = self.routing_info.len();
 
         // remove nodes that have not participated in secondary raptorcast beyond last_participation_prune_threshold
         let non_participating_nodes: Vec<_> = self
@@ -1601,6 +1658,9 @@ where
         }
         trace!("Current routing info: {:?}", self.routing_info);
         trace!("Current pending queue: {:?}", self.pending_queue);
+        if self.routing_info.len() != previous_peer_count {
+            self.publish_peer_membership();
+        }
 
         // get missing validators in the current and next epoch
         let missing_validators = self
@@ -1702,6 +1762,7 @@ where
         if epoch > self.current_epoch {
             debug!(?epoch, "updating current epoch in peer discovery");
             self.current_epoch = epoch;
+            self.publish_peer_membership();
 
             // when a full node is promoted to a validator
             // if publisher mode is enabled, switch role to ValidatorPublisher
@@ -1740,7 +1801,11 @@ where
         );
 
         let mut cmds = Vec::new();
+        let changed = self.epoch_validators.get(&epoch) != Some(&validators);
         self.epoch_validators.insert(epoch, validators);
+        if changed && (epoch == self.current_epoch || epoch == self.current_epoch + Epoch(1)) {
+            self.publish_peer_membership();
+        }
 
         // validator set update are done during epoch boundary block
         if epoch == self.current_epoch + Epoch(1) {
@@ -1841,6 +1906,7 @@ where
             .cloned()
             .collect();
         self.prioritized_full_nodes = prioritized_full_nodes;
+        self.publish_peer_membership();
 
         Vec::new()
     }
@@ -2085,6 +2151,7 @@ mod tests {
             pinned_full_nodes: BTreeSet::new(),
             prioritized_full_nodes: BTreeSet::new(),
             routing_info,
+            peers_table: PeersTable::default(),
             participation_info,
             pending_queue: BTreeMap::new(),
             socket_to_id,
@@ -3573,6 +3640,7 @@ mod tests {
             pinned_full_nodes: BTreeSet::new(),
             prioritized_full_nodes: BTreeSet::new(),
             routing_info,
+            peers_table: PeersTable::default(),
             participation_info: BTreeMap::new(),
             pending_queue,
             socket_to_id: BTreeMap::new(),

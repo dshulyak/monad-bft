@@ -40,6 +40,7 @@ pub mod driver;
 pub mod ipv4_validation;
 pub mod message;
 pub mod mock;
+pub mod peers_table;
 
 pub use message::PeerDiscoveryMessage;
 
@@ -837,6 +838,13 @@ pub enum PeerDiscoveryCommand<ST: CertificateSignatureRecoverable> {
 
 pub trait PeerDiscoveryAlgo {
     type SignatureType: CertificateSignatureRecoverable;
+
+    fn peers_table(
+        &self,
+    ) -> Option<peers_table::PeersTableReader<CertificateSignaturePubKey<Self::SignatureType>>>
+    {
+        None
+    }
 
     fn send_ping(
         &mut self,
