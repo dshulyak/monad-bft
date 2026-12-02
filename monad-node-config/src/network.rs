@@ -21,6 +21,9 @@ use std::{
 use monad_types::DEFAULT_MTU;
 use serde::Deserialize;
 
+pub const DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND: NonZeroU32 =
+    NonZeroU32::new(400).unwrap();
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeNetworkConfig {
@@ -85,8 +88,24 @@ pub struct NodeNetworkConfig {
     #[serde(default = "default_udp_per_ip_handshake_window_ms")]
     pub udp_per_ip_handshake_window_ms: u64,
 
+    /// Shared RaptorCast signature verification budget for ordinary traffic.
     #[serde(default = "default_signature_verifications_per_second")]
     pub signature_verifications_per_second: u32,
+
+    /// RaptorCast secp256k1 verification quota per authenticated UDP peer per second.
+    ///
+    /// The default of 400 is a failsafe for a single sender. Each validator has
+    /// its own budget, so simultaneous floods from many validators can still
+    /// overwhelm the receiver. Receive-side traffic prioritization and fair
+    /// bandwidth allocation are planned to preserve capacity for consensus traffic.
+    ///
+    /// Receive-side traffic prioritization is tracked at
+    /// https://github.com/category-labs/monad-bft/issues/3341
+    ///
+    /// Peer-score-based bandwidth allocation is tracked at
+    /// https://github.com/category-labs/monad-bft/issues/3003
+    #[serde(default = "default_signature_verifications_per_peer_per_second")]
+    pub signature_verifications_per_peer_per_second: NonZeroU32,
 
     #[serde(default = "default_enable_udp_mutishot")]
     pub enable_udp_multishot: bool,
@@ -161,6 +180,10 @@ fn default_signature_verifications_per_second() -> u32 {
     4_000
 }
 
+fn default_signature_verifications_per_peer_per_second() -> NonZeroU32 {
+    DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND
+}
+
 fn default_enable_udp_mutishot() -> bool {
     true
 }
@@ -226,5 +249,17 @@ mod tests {
         assert_eq!(config.udp_per_ip_handshake_limit.get(), 3);
         assert_eq!(config.udp_per_ip_handshake_burst.get(), 2);
         assert_eq!(config.udp_per_ip_handshake_window_ms, 20_000);
+    }
+
+    #[test]
+    fn signature_verification_quota_is_configurable_per_peer() {
+        assert_eq!(
+            parse("max_mbps = 2000")
+                .signature_verifications_per_peer_per_second
+                .get(),
+            400
+        );
+        let config = parse("max_mbps = 2000\nsignature_verifications_per_peer_per_second = 15");
+        assert_eq!(config.signature_verifications_per_peer_per_second.get(), 15);
     }
 }

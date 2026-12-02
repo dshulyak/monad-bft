@@ -564,6 +564,7 @@ pub struct Stake(
 );
 
 pub mod peer_priority;
+pub mod rate_limit;
 
 /// Preserve integer encodings where possible, using strings above TOML's signed integer limit.
 pub mod serde_u64 {

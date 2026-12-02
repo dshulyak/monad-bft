@@ -36,7 +36,9 @@ use monad_crypto::certificate_signature::{
 use monad_dataplane::udp::DEFAULT_MTU;
 use monad_execution_state_read::InMemoryStateInner;
 use monad_executor::Executor;
-use monad_node_config::{FullNodeConfig, FullNodeRaptorCastConfig};
+use monad_node_config::{
+    FullNodeConfig, FullNodeRaptorCastConfig, DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+};
 use monad_raptorcast::config::RaptorCastConfig;
 use monad_secp::SecpSignature;
 use monad_types::{NodeId, Round, SeqNum, Stake};
@@ -336,6 +338,8 @@ where
                             mtu: DEFAULT_MTU,
                             udp_message_max_age_ms: u64::MAX,
                             sig_verification_rate_limit: 10_000,
+                            sig_verification_per_peer_limit:
+                                DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
                             primary_instance: Default::default(),
                             secondary_instance: FullNodeRaptorCastConfig {
                                 enable_publisher: false,

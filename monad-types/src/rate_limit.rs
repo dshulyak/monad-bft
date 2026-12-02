@@ -15,14 +15,14 @@
 
 use std::time::Duration;
 
-pub(crate) struct Gcra {
+pub struct Gcra {
     rate: u128,
     token_cost: u128,
     burst_tolerance: u128,
 }
 
 impl Gcra {
-    pub(crate) fn new(rate: u64, period: Duration, burst: u64) -> Self {
+    pub fn new(rate: u64, period: Duration, burst: u64) -> Self {
         let token_cost = period.as_nanos();
         Self {
             rate: u128::from(rate),
@@ -31,7 +31,7 @@ impl Gcra {
         }
     }
 
-    pub(crate) fn next_arrival(&self, arrival: u128, now: Duration) -> Option<u128> {
+    pub fn next_arrival(&self, arrival: u128, now: Duration) -> Option<u128> {
         let now = now.as_nanos().saturating_mul(self.rate);
         if self.rate == 0 || now < arrival.saturating_sub(self.burst_tolerance) {
             return None;

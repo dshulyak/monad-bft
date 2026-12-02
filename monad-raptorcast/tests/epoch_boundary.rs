@@ -37,6 +37,7 @@ use monad_crypto::certificate_signature::{
 };
 use monad_executor::Executor;
 use monad_executor_glue::{Message, RouterCommand};
+use monad_node_config::DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND;
 use monad_peer_discovery::{
     driver::PeerDiscoveryDriver,
     mock::{NopDiscovery, NopDiscoveryBuilder},
@@ -216,6 +217,7 @@ fn spawn_validator(
             mtu: monad_dataplane::udp::DEFAULT_MTU,
             udp_message_max_age_ms: u64::MAX,
             sig_verification_rate_limit: 10_000,
+            sig_verification_per_peer_limit: DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
             primary_instance: Default::default(),
             secondary_instance: monad_node_config::FullNodeRaptorCastConfig {
                 enable_publisher: false,

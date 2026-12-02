@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
 use monad_crypto::{
@@ -21,7 +21,7 @@ use monad_crypto::{
     signing_domain,
 };
 use monad_executor::ExecutorMetricsChain;
-use monad_types::{Epoch, NodeId, Round};
+use monad_types::{peer_priority::PeerPriorityReader, Epoch, NodeId, Round};
 use monad_validator::{
     proposer_schedule::ProposerSchedule,
     validator_set::{ValidatorSet, ValidatorSetType as _},
@@ -75,6 +75,7 @@ pub(crate) struct UdpState<ST: CertificateSignatureRecoverable> {
     round_info_cache: RoundInfoCache<CertificateSignaturePubKey<ST>>,
 
     signature_verifier: ChunkSignatureVerifier<ST>,
+    peer_priority: Option<Arc<dyn PeerPriorityReader<CertificateSignaturePubKey<ST>>>>,
 
     metrics: UdpStateMetrics,
 }
@@ -84,11 +85,13 @@ impl<ST: CertificateSignatureRecoverable> UdpState<ST> {
         self_id: NodeId<CertificateSignaturePubKey<ST>>,
         max_age_ms: u64,
         sig_verification_rate_limit: u32,
+        sig_verification_per_peer_limit: NonZeroU32,
     ) -> Self {
         let self_id_hash = compute_hash(&self_id);
         let signature_verifier = SignatureVerifier::new()
             .with_cache(SIGNATURE_CACHE_SIZE)
-            .with_rate_limit(sig_verification_rate_limit);
+            .with_rate_limit(sig_verification_rate_limit)
+            .with_per_peer_rate_limit(sig_verification_per_peer_limit);
 
         Self {
             self_id,
@@ -97,10 +100,19 @@ impl<ST: CertificateSignatureRecoverable> UdpState<ST> {
 
             decoder_cache: DecoderCache::default(),
             signature_verifier,
+            peer_priority: None,
             round_info_cache: RoundInfoCache::new(),
 
             metrics: UdpStateMetrics::new(),
         }
+    }
+
+    pub fn set_peer_priority(
+        &mut self,
+        reader: Arc<dyn PeerPriorityReader<CertificateSignaturePubKey<ST>>>,
+    ) {
+        self.decoder_cache.set_peer_priority(reader.clone());
+        self.peer_priority = Some(reader);
     }
 
     pub fn metrics(&self) -> &UdpStateMetrics {
@@ -452,13 +464,14 @@ impl<ST: CertificateSignatureRecoverable> UdpState<ST> {
 
             // "message" here means a raptor-casted chunk (AKA r10 symbol), not the whole final message (proposal)
             let bypass_rate_limiter = |epoch: Epoch| {
-                // validator senders are allowed to bypass signature
-                // verification rate limiting
                 message.sender.as_ref().is_some_and(|sender| {
                     epoch_validators
                         .get(&epoch)
-                        .iter()
-                        .any(|ev| ev.is_member(sender))
+                        .is_some_and(|validators| validators.is_member(sender))
+                        || self
+                            .peer_priority
+                            .as_ref()
+                            .is_some_and(|reader| reader.is_prioritized(&sender.pubkey()))
                 })
             };
 
@@ -477,24 +490,25 @@ impl<ST: CertificateSignatureRecoverable> UdpState<ST> {
                 self_id: &self.self_id,
             };
 
-            let chunk = match packet.validate_chunk(&payload, env) {
-                Ok(chunk) => chunk,
-                Err(InvalidChunk::RateLimited) => {
-                    tracing::debug!(
-                        src_addr = ?message.src_addr,
-                        "rate limited raptorcast chunk signature verification"
-                    );
-                    self.metrics
+            let chunk =
+                match packet.validate_chunk_from_peer(&payload, env, message.sender.as_ref()) {
+                    Ok(chunk) => chunk,
+                    Err(InvalidChunk::RateLimited) => {
+                        tracing::debug!(
+                            src_addr = ?message.src_addr,
+                            "rate limited raptorcast chunk signature verification"
+                        );
+                        self.metrics
                         .executor_metrics_mut()
                         .gauge(GAUGE_RAPTORCAST_DECODING_CACHE_SIGNATURE_VERIFICATIONS_RATE_LIMITED)
                         .inc();
-                    continue;
-                }
-                Err(err) => {
-                    tracing::debug!(src_addr = ?message.src_addr, ?err, "invalid chunk");
-                    continue;
-                }
-            };
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!(src_addr = ?message.src_addr, ?err, "invalid chunk");
+                        continue;
+                    }
+                };
 
             tracing::trace!(
                 src_addr = ?message.src_addr,
@@ -823,6 +837,7 @@ mod tests {
     use std::{
         collections::{HashMap, HashSet},
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        num::NonZeroU32,
     };
 
     use bytes::{Bytes, BytesMut};
@@ -832,6 +847,7 @@ mod tests {
         hasher::{Hasher, HasherType},
     };
     use monad_dataplane::udp::DEFAULT_SEGMENT_SIZE;
+    use monad_node_config::DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND;
     use monad_secp::{KeyPair, SecpSignature};
     use monad_types::{Epoch, NodeId, Stake};
     use monad_validator::validator_set::ValidatorSet;
@@ -1083,7 +1099,12 @@ mod tests {
         let epoch_validators = [(Epoch(1), validators)].into_iter().collect();
         let full_node_groups = FullNodeGroupMap::default();
 
-        let mut udp_state = UdpState::<SignatureType>::new(self_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            self_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         // payload will fail to parse but shouldn't panic on index error
         let payload: Bytes = vec![1_u8; 1024 * 8 + 1].into();
@@ -1312,6 +1333,32 @@ mod tests {
         // Case 4: Same message with bypass: succeeds
         let result4 = parser.parse(&message_b);
         assert!(result4.is_ok());
+
+        let mut parser = ChunkParser::new().with_rate_limit(1);
+        parser.signature_verifier = parser
+            .signature_verifier
+            .with_per_peer_rate_limit(NonZeroU32::MIN);
+        let priority_sender = NodeId::new(make_key_pair(0xf0).pubkey());
+        let ordinary_sender = NodeId::new(make_key_pair(0xf1).pubkey());
+        let mut from_peer = |message: &Bytes, sender: &NodeId<PubKeyType>, prioritized| {
+            RaptorcastPacket::parse(message)?.validate_chunk_from_peer(
+                message,
+                ChunkValidationEnv {
+                    signature_verifier: &mut parser.signature_verifier,
+                    max_age_ms: parser.max_age_ms,
+                    bypass_rate_limiter: |_| prioritized,
+                    self_id: &parser.self_id,
+                },
+                Some(sender),
+            )
+        };
+        assert!(from_peer(&message_a, &priority_sender, true).is_ok());
+        assert!(from_peer(&message_a, &priority_sender, false).is_ok());
+        assert!(matches!(
+            from_peer(&message_b, &priority_sender, true),
+            Err(InvalidChunk::RateLimited)
+        ));
+        assert!(from_peer(&message_b, &ordinary_sender, false).is_ok());
     }
 }
 
@@ -1328,6 +1375,7 @@ mod tests_deterministic {
         certificate_signature::CertificateSignaturePubKey,
         hasher::{Hasher, HasherType},
     };
+    use monad_node_config::DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND;
     use monad_secp::{KeyPair, SecpSignature};
     use monad_types::{Epoch, NodeId, Round, RoundSpan, Stake};
     use monad_validator::validator_set::{
@@ -1575,7 +1623,12 @@ mod tests_deterministic {
         let epoch_validators = [(Epoch(1), validators)].into_iter().collect();
         let full_node_groups = FullNodeGroupMap::default();
 
-        let mut udp_state = UdpState::<SignatureType>::new(self_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            self_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         // payload will fail to parse but shouldn't panic on index error
         let stride = deterministic::DEFAULT_SEGMENT_LEN;
@@ -1736,7 +1789,12 @@ mod tests_deterministic {
         let epoch_validators: BTreeMap<_, _> = [(EPOCH, validators)].into();
         let full_node_groups = FullNodeGroupMap::default();
         let proposer_schedule = StubProposerSchedule::VALID;
-        let mut udp_state = UdpState::<SignatureType>::new(receiver_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            receiver_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let stride = deterministic::DEFAULT_SEGMENT_LEN;
         let mut all_decoded = Vec::new();
@@ -1872,7 +1930,12 @@ mod tests_deterministic {
         let epoch_validators: BTreeMap<_, _> = [(EPOCH, validators)].into();
         let full_node_groups = FullNodeGroupMap::default();
         let proposer_schedule = StubProposerSchedule::VALID;
-        let mut udp_state = UdpState::<SignatureType>::new(receiver_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            receiver_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let subset_len = packets.len() * 2 / 3;
         let stride = deterministic::DEFAULT_SEGMENT_LEN;
@@ -2091,7 +2154,12 @@ mod tests_deterministic {
 
         let epoch_validators: BTreeMap<_, _> = [(EPOCH, small_validators)].into();
         let full_node_groups = FullNodeGroupMap::default();
-        let mut udp_state = UdpState::<SignatureType>::new(receiver_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            receiver_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let mut rebroadcasts = 0;
         let mut decoded = Vec::new();
@@ -2139,7 +2207,12 @@ mod tests_deterministic {
             .unwrap();
         let epoch_validators: BTreeMap<_, _> = [(EPOCH, validators)].into();
         let full_node_groups = FullNodeGroupMap::default();
-        let mut udp_state = UdpState::<SignatureType>::new(receiver_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            receiver_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let mut decoded = Vec::new();
         for packet in &packets {
@@ -2197,7 +2270,12 @@ mod tests_deterministic {
         let epoch_validators: BTreeMap<_, _> = [(EPOCH, validators)].into();
         let full_node_groups = FullNodeGroupMap::default();
         let proposer_schedule = StubProposerSchedule::VALID;
-        let mut udp_state = UdpState::<SignatureType>::new(validator_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            validator_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let stride = deterministic::DEFAULT_SEGMENT_LEN;
 
@@ -2280,7 +2358,12 @@ mod tests_deterministic {
             ))
             .expect("group insert");
 
-        let mut udp_state = UdpState::<SignatureType>::new(receiver_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            receiver_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let group_map: BTreeMap<_, _> = BTreeMap::new();
         let proposer_map = StubProposerSchedule::default();
@@ -2367,7 +2450,12 @@ mod tests_deterministic {
             ))
             .expect("group insert");
 
-        let mut udp_state = UdpState::<SignatureType>::new(receiver_id, u64::MAX, 10_000);
+        let mut udp_state = UdpState::<SignatureType>::new(
+            receiver_id,
+            u64::MAX,
+            10_000,
+            DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+        );
 
         let group_map: BTreeMap<_, _> = BTreeMap::new();
         let proposer_map = StubProposerSchedule::default();

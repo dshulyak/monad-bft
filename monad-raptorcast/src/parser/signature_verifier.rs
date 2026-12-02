@@ -13,14 +13,61 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{hash::Hash, marker::PhantomData, num::NonZeroUsize};
+use std::{
+    hash::Hash,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroUsize},
+    time::{Duration, Instant},
+};
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use lru::LruCache;
-use monad_crypto::certificate_signature::{
-    CertificateSignaturePubKey, CertificateSignatureRecoverable,
+use monad_crypto::{
+    certificate_signature::{CertificateSignaturePubKey, CertificateSignatureRecoverable},
+    signing_domain::SigningDomain,
 };
-use monad_types::NodeId;
+use monad_types::{rate_limit::Gcra, NodeId};
+
+const PEER_HISTORY_CAPACITY: NonZeroUsize = NonZeroUsize::new(16_384).unwrap();
+const PEER_RATE_WINDOW: Duration = Duration::from_secs(1);
+
+struct PeerVerificationLimits<K> {
+    arrivals: LruCache<K, (u128, Duration)>,
+    start: Instant,
+    quota: Gcra,
+}
+
+impl<K: Hash + Eq> PeerVerificationLimits<K> {
+    fn new(rate: NonZeroU32) -> Self {
+        let rate = u64::from(rate.get());
+        Self {
+            arrivals: LruCache::new(PEER_HISTORY_CAPACITY),
+            start: Instant::now(),
+            quota: Gcra::new(rate, PEER_RATE_WINDOW, rate),
+        }
+    }
+
+    fn next_arrival(&self, peer: &K) -> Option<(u128, Duration)> {
+        let now = self.start.elapsed();
+        let arrival = if let Some((arrival, _)) = self.arrivals.peek(peer) {
+            *arrival
+        } else {
+            // Churn must not evict an active budget and let that peer start over.
+            if self.arrivals.len() == self.arrivals.cap().get()
+                && self
+                    .arrivals
+                    .peek_lru()
+                    .is_some_and(|(_, (_, last))| now - *last < PEER_RATE_WINDOW)
+            {
+                return None;
+            }
+            0
+        };
+        self.quota
+            .next_arrival(arrival, now)
+            .map(|next| (next, now))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureVerifierError {
@@ -36,6 +83,7 @@ where
 {
     signature_cache: Option<LruCache<CacheKey, NodeId<CertificateSignaturePubKey<ST>>>>,
     rate_limiter: Option<DefaultDirectRateLimiter>,
+    peer_limits: Option<PeerVerificationLimits<NodeId<CertificateSignaturePubKey<ST>>>>,
     _signing_domain: PhantomData<SD>,
 }
 
@@ -47,6 +95,7 @@ where
         Self {
             signature_cache: None,
             rate_limiter: None,
+            peer_limits: None,
             _signing_domain: PhantomData,
         }
     }
@@ -62,10 +111,50 @@ where
 
     pub fn with_rate_limit(mut self, rate_per_second: u32) -> Self {
         let quota = Quota::per_second(
-            std::num::NonZero::new(rate_per_second).expect("rate limit must be non-zero"),
+            NonZeroU32::new(rate_per_second).expect("rate limit must be non-zero"),
         );
         self.rate_limiter = Some(RateLimiter::direct(quota));
         self
+    }
+
+    pub fn with_per_peer_rate_limit(mut self, rate_per_second: NonZeroU32) -> Self {
+        self.peer_limits = Some(PeerVerificationLimits::new(rate_per_second));
+        self
+    }
+
+    pub(crate) fn verify_from_peer(
+        &mut self,
+        signature: ST,
+        data: &[u8],
+        sender: Option<&NodeId<CertificateSignaturePubKey<ST>>>,
+        prioritized: bool,
+    ) -> Result<NodeId<CertificateSignaturePubKey<ST>>, SignatureVerifierError>
+    where
+        SD: SigningDomain,
+    {
+        let Some(peer) = sender else {
+            return if prioritized {
+                self.verify_force(signature, data)
+            } else {
+                self.verify(signature, data)
+            };
+        };
+        let peer_charge = self
+            .peer_limits
+            .as_ref()
+            .map(|limits| {
+                limits
+                    .next_arrival(peer)
+                    .ok_or(SignatureVerifierError::RateLimited)
+            })
+            .transpose()?;
+        if !prioritized && !self.check_rate_limit() {
+            return Err(SignatureVerifierError::RateLimited);
+        }
+        if let Some((limits, charge)) = self.peer_limits.as_mut().zip(peer_charge) {
+            limits.arrivals.put(*peer, charge);
+        }
+        self.verify_unchecked(signature, data)
     }
 
     /// Try to load author from cache only, without signature verification.
@@ -87,7 +176,7 @@ where
         data: &[u8],
     ) -> Result<NodeId<CertificateSignaturePubKey<ST>>, SignatureVerifierError>
     where
-        SD: monad_crypto::signing_domain::SigningDomain,
+        SD: SigningDomain,
     {
         // Check rate limit before expensive signature recovery
         if !self.check_rate_limit() {
@@ -104,10 +193,9 @@ where
         data: &[u8],
     ) -> Result<NodeId<CertificateSignaturePubKey<ST>>, SignatureVerifierError>
     where
-        SD: monad_crypto::signing_domain::SigningDomain,
+        SD: SigningDomain,
     {
-        // We still register the verification in the rate limiter, but
-        // ignore the result.
+        // Keep the shared accounting used by callers without a sender key.
         let _ = self.check_rate_limit();
         self.verify_unchecked(signature, data)
     }
@@ -118,7 +206,7 @@ where
         data: &[u8],
     ) -> Result<NodeId<CertificateSignaturePubKey<ST>>, SignatureVerifierError>
     where
-        SD: monad_crypto::signing_domain::SigningDomain,
+        SD: SigningDomain,
     {
         let author_pubkey = signature
             .recover_pubkey::<SD>(data)
@@ -152,11 +240,7 @@ where
     ST: CertificateSignatureRecoverable,
 {
     fn default() -> Self {
-        Self {
-            signature_cache: None,
-            rate_limiter: None,
-            _signing_domain: PhantomData,
-        }
+        Self::new()
     }
 }
 
@@ -237,6 +321,43 @@ mod tests {
         // With bypass, should succeed
         let result3 = verifier.verify_force(sig2, data2);
         assert!(result3.is_ok(), "verify with bypass should succeed");
+    }
+
+    #[test]
+    fn per_peer_limit_is_independent_of_priority_and_the_shared_budget() {
+        let mut verifier: TestSignatureVerifier = SignatureVerifier::new()
+            .with_rate_limit(1)
+            .with_per_peer_rate_limit(NonZeroU32::MIN);
+        let priority = NodeId::new(make_keypair(1).pubkey());
+        let ordinary = NodeId::new(make_keypair(2).pubkey());
+        let other = NodeId::new(make_keypair(3).pubkey());
+        let author = make_keypair(4);
+        let data = b"forwarded chunk";
+        let signature = author.sign::<signing_domain::RaptorcastChunk>(data);
+
+        let recovered = verifier
+            .verify_from_peer(signature, data, Some(&priority), true)
+            .unwrap();
+        assert_eq!(recovered.pubkey(), author.pubkey());
+        assert_eq!(
+            verifier.verify_from_peer(signature, data, Some(&priority), true),
+            Err(SignatureVerifierError::RateLimited)
+        );
+        assert_eq!(
+            verifier.verify_from_peer(signature, data, Some(&priority), false),
+            Err(SignatureVerifierError::RateLimited)
+        );
+
+        assert!(verifier
+            .verify_from_peer(signature, data, Some(&ordinary), false)
+            .is_ok());
+        assert_eq!(
+            verifier.verify_from_peer(signature, data, Some(&other), false),
+            Err(SignatureVerifierError::RateLimited)
+        );
+        assert!(verifier
+            .verify_from_peer(signature, data, Some(&other), true)
+            .is_ok());
     }
 
     #[test]

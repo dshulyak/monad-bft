@@ -21,12 +21,12 @@ use std::{
 
 use lru::LruCache;
 use monad_executor::ExecutorMetrics;
+use monad_types::rate_limit::Gcra;
 use tracing::{debug, trace};
 
 use crate::{
     config::Config,
     metrics::{init_filter_executor_metrics, MetricNames},
-    rate_limit::Gcra,
     state::State,
 };
 

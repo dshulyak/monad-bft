@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable, PubKey,
@@ -38,8 +38,11 @@ where
     // Maximum age of UDP messages in milliseconds. Messages older than this will be rejected.
     pub udp_message_max_age_ms: u64,
 
-    /// Rate limit for signature verifications performed by raptorcast
+    /// Shared verification rate limit for ordinary traffic.
     pub sig_verification_rate_limit: u32,
+
+    /// Signature verification rate limit for each authenticated UDP sender.
+    pub sig_verification_per_peer_limit: NonZeroU32,
 
     // The primary instance owns the receive side of the UDP traffic used for
     // raptorcast and hence is mandatory in all configuration cases.
@@ -63,6 +66,7 @@ where
             mtu: self.mtu,
             udp_message_max_age_ms: self.udp_message_max_age_ms,
             sig_verification_rate_limit: self.sig_verification_rate_limit,
+            sig_verification_per_peer_limit: self.sig_verification_per_peer_limit,
             primary_instance: self.primary_instance.clone(),
             secondary_instance: self.secondary_instance.clone(),
         }

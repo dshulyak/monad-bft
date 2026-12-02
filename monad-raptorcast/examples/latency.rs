@@ -37,7 +37,10 @@ use monad_crypto::certificate_signature::{
 use monad_dataplane::DataplaneBuilder;
 use monad_executor::{Executor, ExecutorMetricsChain};
 use monad_executor_glue::{Message, RouterCommand};
-use monad_node_config::{fullnode_raptorcast::FullNodeRaptorCastConfig, FullNodeConfig};
+use monad_node_config::{
+    fullnode_raptorcast::FullNodeRaptorCastConfig, FullNodeConfig,
+    DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+};
 use monad_peer_discovery::{
     driver::PeerDiscoveryDriver,
     mock::{NopDiscovery, NopDiscoveryBuilder},
@@ -315,6 +318,7 @@ fn create_raptorcast_config(keypair: Arc<KeyPair>) -> RaptorCastConfig<Signature
         mtu: monad_dataplane::udp::DEFAULT_MTU,
         udp_message_max_age_ms: 5000,
         sig_verification_rate_limit: 4_000,
+        sig_verification_per_peer_limit: DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
         primary_instance: RaptorCastConfigPrimary::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,

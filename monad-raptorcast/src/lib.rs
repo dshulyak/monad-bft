@@ -46,7 +46,9 @@ use monad_executor::{Executor, ExecutorMetrics, ExecutorMetricsChain};
 use monad_executor_glue::{
     ControlPanelEvent, GetFullNodes, GetPeers, Message, MonadEvent, PeerEntry, RouterCommand,
 };
-use monad_node_config::{FullNodeConfig, FullNodeRaptorCastConfig};
+use monad_node_config::{
+    FullNodeConfig, FullNodeRaptorCastConfig, DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
+};
 use monad_peer_discovery::{
     driver::{PeerDiscoveryDriver, PeerDiscoveryEmit},
     message::PeerDiscoveryMessage,
@@ -286,6 +288,7 @@ where
             self_id,
             config.udp_message_max_age_ms,
             config.sig_verification_rate_limit,
+            config.sig_verification_per_peer_limit,
         );
 
         let mut this = Self {
@@ -330,6 +333,7 @@ where
         };
         if let Some(table) = peer_table {
             let table = Arc::new(table);
+            this.udp_state.set_peer_priority(table.clone());
             this.udp_socket.set_peer_table(table.clone());
             if let Some(transport) = this.direct_udp_transport.as_mut() {
                 transport.set_peer_table(table);
@@ -1004,6 +1008,7 @@ where
         mtu: DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX, // No timestamp validation for tests
         sig_verification_rate_limit: 10_000,
+        sig_verification_per_peer_limit: DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
         primary_instance: Default::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,
@@ -1068,6 +1073,7 @@ where
         mtu: DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX,
         sig_verification_rate_limit: 10_000,
+        sig_verification_per_peer_limit: DEFAULT_SIGNATURE_VERIFICATIONS_PER_PEER_PER_SECOND,
         primary_instance: Default::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,

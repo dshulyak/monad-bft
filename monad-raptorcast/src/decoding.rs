@@ -30,7 +30,7 @@ use lru::LruCache;
 use monad_crypto::certificate_signature::PubKey;
 use monad_executor::{ExecutorMetrics, ExecutorMetricsChain};
 use monad_raptor::ManagedDecoder;
-use monad_types::{NodeId, Stake};
+use monad_types::{peer_priority::PeerPriorityReader, NodeId, Stake};
 use monad_validator::validator_set::{ValidatorSet, ValidatorSetType as _};
 use rand::Rng as _;
 
@@ -160,6 +160,7 @@ where
     PT: PubKey,
 {
     pending_messages: TieredCache<PT>,
+    peer_priority: Option<Arc<dyn PeerPriorityReader<PT>>>,
     recently_decoded: LruCache<CacheKey, RecentlyDecodedState>,
     metrics: ExecutorMetrics,
 }
@@ -184,8 +185,13 @@ where
         Self {
             recently_decoded: LruCache::new(recently_decoded_cache_size),
             pending_messages: TieredCache::new(config),
+            peer_priority: None,
             metrics: init_executor_metrics(),
         }
+    }
+
+    pub fn set_peer_priority(&mut self, reader: Arc<dyn PeerPriorityReader<PT>>) {
+        self.peer_priority = Some(reader);
     }
 
     pub fn try_decode(
@@ -194,43 +200,40 @@ where
         context: &DecodingContext<'_, PT>,
     ) -> Result<TryDecodeStatus<PT>, TryDecodeError> {
         let cache_key = CacheKey::from_message(message);
-        // the usage pattern of this variable is to appease the Rust
-        // borrow checker that rejects simple in-place mutation of
-        // self.metrics.
-        let cache_hit_metric;
-        let decoder_state = match self.decoder_state_entry(&cache_key, message, context) {
-            Some(MessageCacheEntry::RecentlyDecoded(recently_decoded)) => {
-                // the app message was recently decoded
-                recently_decoded.handle_message(message)?;
-                self.metrics.gauge(METRIC_RECENTLY_DECODED_HIT).inc();
-                return Ok(TryDecodeStatus::RecentlyDecoded);
-            }
+        let (tier, cache_hit_metric, decoder_state) =
+            match self.decoder_state_entry(&cache_key, message) {
+                Some(MessageCacheEntry::RecentlyDecoded(recently_decoded)) => {
+                    // the app message was recently decoded
+                    recently_decoded.handle_message(message)?;
+                    self.metrics.gauge(METRIC_RECENTLY_DECODED_HIT).inc();
+                    return Ok(TryDecodeStatus::RecentlyDecoded);
+                }
 
-            Some(MessageCacheEntry::Pending(decoder_state)) => {
-                // the decoder is in pending state
-                decoder_state
-                    .handle_message(message)
-                    .map_err(TryDecodeError::InvalidSymbol)?;
-                cache_hit_metric = METRIC_PENDING_HIT;
-                decoder_state
-            }
+                Some(MessageCacheEntry::Pending(tier, decoder_state)) => {
+                    // the decoder is in pending state
+                    decoder_state
+                        .handle_message(message)
+                        .map_err(TryDecodeError::InvalidSymbol)?;
+                    (tier, METRIC_PENDING_HIT, decoder_state)
+                }
 
-            None => {
-                // the decoder state is not in cache, try create a new one
-                let decoder_state = DecoderState::from_initial_message(message, context)
-                    .map_err(TryDecodeError::InvalidSymbol)?;
+                None => {
+                    // the decoder state is not in cache, try create a new one
+                    let decoder_state = DecoderState::from_initial_message(message, context)
+                        .map_err(TryDecodeError::InvalidSymbol)?;
 
-                let Some(decoder_state) =
-                    self.insert_decoder_state(&cache_key, message, decoder_state, context)
-                else {
-                    // the cache rejected the new entry
-                    self.metrics.gauge(METRIC_NEW_ENTRY).inc();
-                    return Ok(TryDecodeStatus::RejectedByCache);
-                };
-                cache_hit_metric = METRIC_NEW_ENTRY;
-                decoder_state
-            }
-        };
+                    let tier =
+                        MessageTier::from_message(message, context, self.peer_priority.as_deref());
+                    let cache = self.pending_messages.tier_mut(tier);
+                    cache.insert(&cache_key, message, decoder_state, context);
+                    let Some(decoder_state) = cache.get_mut(&cache_key) else {
+                        // the cache rejected the new entry
+                        self.metrics.gauge(METRIC_NEW_ENTRY).inc();
+                        return Ok(TryDecodeStatus::RejectedByCache);
+                    };
+                    (tier, METRIC_NEW_ENTRY, decoder_state)
+                }
+            };
 
         if !decoder_state.decoder.try_decode() {
             self.metrics.gauge(cache_hit_metric).inc();
@@ -252,8 +255,10 @@ where
         decoded.truncate(app_message_len);
         let decoded = Bytes::from(decoded);
 
-        let decoder_state = self
-            .remove_decoder_state(&cache_key, message, context)
+        let (_, decoder_state) = self
+            .pending_messages
+            .tier_mut(tier)
+            .remove(&cache_key)
             .expect("decoder state must exist");
 
         self.recently_decoded
@@ -277,41 +282,14 @@ where
         &mut self,
         cache_key: &CacheKey,
         message: &ValidatedChunk<PT>,
-        context: &DecodingContext<'_, PT>,
     ) -> Option<MessageCacheEntry<'_>> {
         if let Some(recently_decoded) = self.recently_decoded.get_mut(cache_key) {
             return Some(MessageCacheEntry::RecentlyDecoded(recently_decoded));
         }
 
-        let cache = self.pending_messages.get_cache_tier(message, context);
-
-        if let Some(decoder_state) = cache.get_mut(cache_key) {
-            return Some(MessageCacheEntry::Pending(decoder_state));
-        }
-
-        None
-    }
-
-    fn insert_decoder_state(
-        &mut self,
-        cache_key: &CacheKey,
-        message: &ValidatedChunk<PT>,
-        decoder_state: DecoderState,
-        context: &DecodingContext<'_, PT>,
-    ) -> Option<&mut DecoderState> {
-        let cache = self.pending_messages.get_cache_tier(message, context);
-        cache.insert(cache_key, message, decoder_state, context);
-        cache.get_mut(cache_key)
-    }
-
-    fn remove_decoder_state(
-        &mut self,
-        cache_key: &CacheKey,
-        message: &ValidatedChunk<PT>,
-        context: &DecodingContext<'_, PT>,
-    ) -> Option<DecoderState> {
-        let cache = self.pending_messages.get_cache_tier(message, context);
-        cache.remove(cache_key).map(|(_author, state)| state)
+        self.pending_messages
+            .get_pending(cache_key, message.broadcast_mode)
+            .map(|(tier, state)| MessageCacheEntry::Pending(tier, state))
     }
 
     #[cfg(test)]
@@ -370,7 +348,11 @@ enum MessageTier {
 }
 
 impl MessageTier {
-    fn from_message<PT>(message: &ValidatedChunk<PT>, context: &DecodingContext<'_, PT>) -> Self
+    fn from_message<PT>(
+        message: &ValidatedChunk<PT>,
+        context: &DecodingContext<'_, PT>,
+        peer_priority: Option<&dyn PeerPriorityReader<PT>>,
+    ) -> Self
     where
         PT: PubKey,
     {
@@ -378,10 +360,12 @@ impl MessageTier {
             return MessageTier::Broadcast;
         }
 
-        if let Some(validator_set) = context.validator_set {
-            if validator_set.is_member(&message.author) {
-                return MessageTier::Validator;
-            }
+        if context
+            .validator_set
+            .is_some_and(|validators| validators.is_member(&message.author))
+            || peer_priority.is_some_and(|reader| reader.is_prioritized(&message.author.pubkey()))
+        {
+            return MessageTier::Validator;
         }
 
         MessageTier::P2P
@@ -420,16 +404,33 @@ where
         }
     }
 
-    fn get_cache_tier<'a>(
-        &'a mut self,
-        message: &ValidatedChunk<PT>,
-        context: &DecodingContext<'_, PT>,
-    ) -> &'a mut SoftQuotaCache<PT> {
-        match MessageTier::from_message(message, context) {
+    fn tier_mut(&mut self, tier: MessageTier) -> &mut SoftQuotaCache<PT> {
+        match tier {
             MessageTier::Broadcast => &mut self.broadcast,
             MessageTier::Validator => &mut self.validator,
             MessageTier::P2P => &mut self.p2p,
         }
+    }
+
+    fn get_pending(
+        &mut self,
+        cache_key: &CacheKey,
+        broadcast_mode: BroadcastMode,
+    ) -> Option<(MessageTier, &mut DecoderState)> {
+        if !matches!(broadcast_mode, BroadcastMode::Unspecified) {
+            return self
+                .broadcast
+                .get_mut(cache_key)
+                .map(|state| (MessageTier::Broadcast, state));
+        }
+
+        // A pending unicast keeps its admission tier across live priority changes.
+        if let Some(state) = self.validator.get_mut(cache_key) {
+            return Some((MessageTier::Validator, state));
+        }
+        self.p2p
+            .get_mut(cache_key)
+            .map(|state| (MessageTier::P2P, state))
     }
 
     #[cfg(test)]
@@ -1412,7 +1413,7 @@ impl<PT: PubKey> QuotaPolicy<PT> for QuotaByStake {
 }
 
 enum MessageCacheEntry<'a> {
-    Pending(&'a mut DecoderState),
+    Pending(MessageTier, &'a mut DecoderState),
     RecentlyDecoded(&'a mut RecentlyDecodedState),
 }
 
@@ -2015,6 +2016,42 @@ mod test {
     }
 
     #[test]
+    fn priority_changes_only_affect_new_decoder_entries() {
+        let author = node_id(1);
+        let ordinary_payload = Bytes::from(vec![1; APP_MESSAGE_LEN]);
+        let priority_payload = Bytes::from(vec![2; APP_MESSAGE_LEN]);
+        let ordinary_symbols = make_symbols(&ordinary_payload, author, UNIX_TS_MS);
+        let priority_symbols = make_symbols(&priority_payload, author, UNIX_TS_MS);
+        let context = DecodingContext::new(None, UNIX_TS_MS);
+        let mut cache = make_cache(1, 1, 1);
+
+        assert!(matches!(
+            cache.try_decode(&ordinary_symbols[0], &context),
+            Ok(TryDecodeStatus::NeedsMoreSymbols)
+        ));
+        cache.set_peer_priority(Arc::new(HashSet::from([author.pubkey()])));
+        assert!(matches!(
+            cache.try_decode(&ordinary_symbols[1], &context),
+            Ok(TryDecodeStatus::NeedsMoreSymbols)
+        ));
+        assert!(matches!(
+            cache.try_decode(&priority_symbols[0], &context),
+            Ok(TryDecodeStatus::NeedsMoreSymbols)
+        ));
+        assert_eq!(cache.pending_len(MessageTier::P2P), 1);
+        assert_eq!(cache.pending_len(MessageTier::Validator), 1);
+
+        cache.set_peer_priority(Arc::new(HashSet::new()));
+        let decoded =
+            try_decode_all(&mut cache, &context, priority_symbols.iter().skip(1)).unwrap();
+        assert_eq!(decoded, vec![(author, priority_payload)]);
+        let decoded =
+            try_decode_all(&mut cache, &context, ordinary_symbols.iter().skip(2)).unwrap();
+        assert_eq!(decoded, vec![(author, ordinary_payload)]);
+        assert!(cache.consistency_breaches().is_empty());
+    }
+
+    #[test]
     fn test_tiered_caches_work_independently() {
         let symbols_p2p = make_symbols(
             &Bytes::from(vec![1u8; APP_MESSAGE_LEN]),
@@ -2105,9 +2142,7 @@ mod test {
         // The old message should be pruned.
         assert_eq!(cache.pending_len(MessageTier::P2P), 10);
         let key = CacheKey::from_message(&symbols[0]);
-        assert!(cache
-            .decoder_state_entry(&key, &symbols[0], &context)
-            .is_none());
+        assert!(cache.decoder_state_entry(&key, &symbols[0]).is_none());
     }
 
     #[test]

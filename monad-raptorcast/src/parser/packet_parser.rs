@@ -737,7 +737,7 @@ pub type CommonRaptorcastHeader<'a> = Ref<&'a [u8], RaptorcastHeader>;
 pub struct ChunkValidationEnv<'a, ST: CertificateSignatureRecoverable, F> {
     // signature verification cache & rate limiter
     pub signature_verifier: &'a mut ChunkSignatureVerifier<ST>,
-    // bypass sig verification rate limiter if validator is sender
+    // Priority admission for an authenticated sender in the chunk epoch.
     pub bypass_rate_limiter: F,
     // replay protection
     pub max_age_ms: u64,
@@ -792,8 +792,26 @@ impl<'a> RaptorcastPacket<'a> {
         ST: CertificateSignatureRecoverable,
         F: FnOnce(Epoch) -> bool,
     {
+        self.validate_chunk_from_peer(message, env, None)
+    }
+
+    pub(crate) fn validate_chunk_from_peer<ST, F>(
+        &self,
+        message: &Bytes,
+        env: ChunkValidationEnv<'_, ST, F>,
+        sender: Option<&NodeId<CertificateSignaturePubKey<ST>>>,
+    ) -> Result<ValidatedChunk<CertificateSignaturePubKey<ST>>, InvalidChunk>
+    where
+        ST: CertificateSignatureRecoverable,
+        F: FnOnce(Epoch) -> bool,
+    {
         let meta = self.validate_chunk_meta(env.max_age_ms)?;
-        let author = verify_signature(env.signature_verifier, &meta, env.bypass_rate_limiter)?;
+        let author = verify_signature(
+            env.signature_verifier,
+            &meta,
+            env.bypass_rate_limiter,
+            sender,
+        )?;
         let chunk = match &self.versioned {
             RaptorcastPacketVersioned::V0(v0) => v0.split_chunk(message)?,
             RaptorcastPacketVersioned::V1(v1) => v1.split_chunk(message)?,
@@ -844,6 +862,7 @@ fn verify_signature<ST, F>(
     signature_verifier: &mut ChunkSignatureVerifier<ST>,
     chunk_meta: &ChunkMeta,
     bypass_rate_limiter: F,
+    sender: Option<&NodeId<CertificateSignaturePubKey<ST>>>,
 ) -> Result<NodeId<CertificateSignaturePubKey<ST>>, InvalidChunk>
 where
     ST: CertificateSignatureRecoverable,
@@ -858,14 +877,13 @@ where
     let signature = <ST as CertificateSignature>::deserialize(signature)
         .map_err(|_| InvalidChunk::InvalidSignature)?;
 
-    // bypass signature verification rate limiter if sender is
-    // validator.
-    let bypass = chunk_meta.get_epoch().is_some_and(bypass_rate_limiter);
-    let author = if bypass {
-        signature_verifier.verify_force(signature, signed_over_data.signed_message())
-    } else {
-        signature_verifier.verify(signature, signed_over_data.signed_message())
-    }?;
+    let prioritized = chunk_meta.get_epoch().is_some_and(bypass_rate_limiter);
+    let author = signature_verifier.verify_from_peer(
+        signature,
+        signed_over_data.signed_message(),
+        sender,
+        prioritized,
+    )?;
     signature_verifier.save_cache(*signed_over_data, author);
 
     Ok(author)
