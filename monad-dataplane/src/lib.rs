@@ -357,6 +357,7 @@ impl DataplaneBuilder {
                                     workers: udp_tx_workers,
                                 },
                                 udp_bound_addrs_tx,
+                                addrlist.peer_table().clone(),
                                 metrics,
                             );
 
@@ -390,6 +391,8 @@ impl DataplaneBuilder {
                 reader: UdpSocketReader {
                     socket_id: id,
                     ingress_rx,
+                    peer_table: addrlist.peer_table().clone(),
+                    metrics: metrics.clone(),
                 },
                 writer: UdpSocketWriter {
                     socket_id: id,
@@ -448,25 +451,49 @@ pub struct Dataplane {
 pub struct UdpSocketReader {
     socket_id: UdpSocketId,
     ingress_rx: mpsc::Receiver<RecvUdpMsg>,
+    peer_table: Arc<dyn PeerTableReader>,
+    metrics: DataplaneMetrics,
 }
 
 impl UdpSocketReader {
     pub async fn recv_many(&mut self, messages: &mut Vec<RecvUdpMsg>, limit: usize) -> usize {
         assert!(limit != 0, "UDP receive batch limit must be non-zero");
-        let received = self.ingress_rx.recv_many(messages, limit).await;
-        assert!(
-            received != 0,
-            "socket {:?} ingress channel closed",
-            self.socket_id
-        );
-        received
+        let start = messages.len();
+        loop {
+            let received = self.ingress_rx.recv_many(messages, limit).await;
+            assert!(
+                received != 0,
+                "socket {:?} ingress channel closed",
+                self.socket_id
+            );
+            // A ban can arrive while a datagram is queued for the consumer.
+            let dropped = messages
+                .extract_if(start.., |message| {
+                    self.peer_table.is_banned(message.src_addr.ip())
+                })
+                .count();
+            if dropped != 0 {
+                self.metrics
+                    .udp_ingress_messages_dropped_banned
+                    .add(dropped as u64);
+            }
+            if received > dropped {
+                return received - dropped;
+            }
+        }
     }
 
     pub async fn recv(&mut self) -> RecvUdpMsg {
-        self.ingress_rx
-            .recv()
-            .await
-            .unwrap_or_else(|| panic!("socket {:?} ingress channel closed", self.socket_id))
+        loop {
+            let message =
+                self.ingress_rx.recv().await.unwrap_or_else(|| {
+                    panic!("socket {:?} ingress channel closed", self.socket_id)
+                });
+            if !self.peer_table.is_banned(message.src_addr.ip()) {
+                return message;
+            }
+            self.metrics.udp_ingress_messages_dropped_banned.inc();
+        }
     }
 }
 
