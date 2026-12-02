@@ -14,7 +14,6 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     time::Duration,
@@ -55,9 +54,6 @@ pub struct Filter {
     ip_request_history: LruCache<IpAddr, Duration>,
     ip_rate_limit_window: Duration,
     ip_burst_tolerance: Duration,
-    priority_ip_request_history: HashMap<IpAddr, Duration>,
-    priority_ip_rate_limit_window: Duration,
-    priority_ip_burst_tolerance: Duration,
     total_transport_sessions: usize,
     max_pending_accepted_sessions: usize,
     metrics: ExecutorMetrics,
@@ -90,9 +86,6 @@ impl Filter {
             ip_request_history: LruCache::new(NonZeroUsize::new(ip_history_capacity).unwrap()),
             ip_rate_limit_window,
             ip_burst_tolerance: ip_rate_limit_window.saturating_mul(ip_rate_limit_burst.get() - 1),
-            priority_ip_request_history: HashMap::new(),
-            priority_ip_rate_limit_window: Duration::ZERO,
-            priority_ip_burst_tolerance: Duration::ZERO,
             total_transport_sessions,
             max_pending_accepted_sessions,
             metrics: init_filter_executor_metrics(metric_names),
@@ -102,19 +95,6 @@ impl Filter {
 
     pub fn metrics(&self) -> &ExecutorMetrics {
         &self.metrics
-    }
-
-    pub(crate) fn configure_priority_rate(&mut self, window: Duration, burst: NonZeroU32) {
-        self.priority_ip_rate_limit_window = window;
-        self.priority_ip_burst_tolerance = window.saturating_mul(burst.get() - 1);
-    }
-
-    pub(crate) fn set_prioritized_ips(&mut self, ips: HashSet<IpAddr>) {
-        self.priority_ip_request_history
-            .retain(|ip, _| ips.contains(ip));
-        for ip in ips {
-            self.priority_ip_request_history.entry(ip).or_default();
-        }
     }
 
     pub fn tick(&mut self, duration_since_start: Duration) {
@@ -153,9 +133,7 @@ impl Filter {
         cookie_valid: bool,
     ) -> FilterAction {
         trace!(remote_addr = %remote_addr, cookie_valid = cookie_valid, "applying filter");
-        let ip = remote_addr.ip();
-        // A validator can qualify for reserved capacity before discovery confirms its IP.
-        // Check the ordinary limits again after authenticating the peer key.
+        // Check eligibility for reserved capacity after authenticating the peer key.
         let has_prioritized_keys = state.has_prioritized_keys();
         let ordinary_full = state.ordinary_transport_full(self.total_transport_sessions);
         let action = if !has_prioritized_keys && ordinary_full {
@@ -166,24 +144,6 @@ impl Filter {
         {
             FilterAction::Drop
         } else if cookie_valid {
-            if let Some(arrival_time) = self.priority_ip_request_history.get_mut(&ip) {
-                if let Some(next_arrival) = next_ip_arrival(
-                    *arrival_time,
-                    duration_since_start,
-                    self.priority_ip_rate_limit_window,
-                    self.priority_ip_burst_tolerance,
-                ) {
-                    *arrival_time = next_arrival;
-                    self.metrics
-                        .gauge(self.metric_names.filter_priority_pass)
-                        .inc();
-                    self.record_metric(FilterAction::Pass);
-                    return FilterAction::Pass;
-                }
-                self.metrics
-                    .gauge(self.metric_names.filter_priority_fallback)
-                    .inc();
-            }
             self.check_verified_request(remote_addr, duration_since_start)
         } else if ordinary_full
             || (handshake_kind == HandshakeKind::Initiation
@@ -272,14 +232,12 @@ impl Filter {
             .peek(&ip)
             .copied()
             .unwrap_or(duration_since_start);
-        let Some(next_arrival) = next_ip_arrival(
-            arrival_time,
-            duration_since_start,
-            self.ip_rate_limit_window,
-            self.ip_burst_tolerance,
-        ) else {
+        if duration_since_start < arrival_time.saturating_sub(self.ip_burst_tolerance) {
             return true;
-        };
+        }
+        let next_arrival = arrival_time
+            .max(duration_since_start)
+            .saturating_add(self.ip_rate_limit_window);
         self.ip_request_history.put(ip, next_arrival);
         false
     }
@@ -292,16 +250,6 @@ impl Filter {
         };
         self.metrics.gauge(metric).inc();
     }
-}
-
-fn next_ip_arrival(
-    arrival: Duration,
-    now: Duration,
-    window: Duration,
-    burst_tolerance: Duration,
-) -> Option<Duration> {
-    (now >= arrival.saturating_sub(burst_tolerance))
-        .then(|| arrival.max(now).saturating_add(window))
 }
 
 #[cfg(test)]
@@ -341,36 +289,6 @@ mod tests {
             config.total_transport_sessions,
             config.max_pending_accepted_sessions,
         )
-    }
-
-    #[test]
-    fn priority_rate_budget_is_per_ip_and_preserved_on_refresh() {
-        let mut filter = default_filter();
-        filter.handshake_cookie_verified_rate_limit = 1;
-        filter.configure_priority_rate(Duration::from_secs(2), NonZeroU32::MIN);
-        let state = State::<()>::new(DEFAULT_METRICS, 100);
-        let first: SocketAddr = "192.0.2.1:8001".parse().unwrap();
-        let second: SocketAddr = "192.0.2.2:8001".parse().unwrap();
-        let ips = HashSet::from([first.ip(), second.ip()]);
-        let apply = |filter: &mut Filter, addr| {
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                true,
-            )
-        };
-
-        filter.set_prioritized_ips(ips.clone());
-        assert_eq!(apply(&mut filter, first), FilterAction::Pass);
-        assert_eq!(filter.cookie_verified_counter, 0);
-
-        filter.set_prioritized_ips(ips);
-        assert_eq!(apply(&mut filter, first), FilterAction::Pass);
-        assert_eq!(filter.cookie_verified_counter, 1);
-        assert_eq!(apply(&mut filter, first), FilterAction::Drop);
-        assert_eq!(apply(&mut filter, second), FilterAction::Pass);
     }
 
     proptest! {

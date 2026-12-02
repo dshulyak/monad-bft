@@ -16,7 +16,7 @@
 use std::{
     collections::HashSet,
     future::Future,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
     time::Instant,
@@ -161,12 +161,8 @@ where
         monad_dataplane::udp::segment_size_for_mtu(mtu) - AP::HEADER_SIZE
     }
 
-    pub(crate) fn set_validator_priority(
-        &mut self,
-        keys: HashSet<AP::PublicKey>,
-        ips: HashSet<IpAddr>,
-    ) {
-        self.auth_protocol.set_validator_priority(keys, ips);
+    pub(crate) fn set_validator_priority(&mut self, keys: HashSet<AP::PublicKey>) {
+        self.auth_protocol.set_validator_priority(keys);
     }
 
     pub async fn recv(&mut self) -> Result<AuthRecvMsg<AP::PublicKey>, AP::Error> {
@@ -441,12 +437,8 @@ where
         self.socket.flush();
     }
 
-    pub(crate) fn set_validator_priority(
-        &mut self,
-        keys: HashSet<AP::PublicKey>,
-        ips: HashSet<IpAddr>,
-    ) {
-        self.socket.set_validator_priority(keys, ips);
+    pub(crate) fn set_validator_priority(&mut self, keys: HashSet<AP::PublicKey>) {
+        self.socket.set_validator_priority(keys);
     }
 
     pub fn has_any_session_by_public_key(&self, public_key: &AP::PublicKey) -> bool {

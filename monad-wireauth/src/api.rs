@@ -15,7 +15,7 @@
 
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     time::{Duration, Instant},
 };
 
@@ -76,7 +76,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             config.cookie_refresh_duration,
         );
 
-        let mut filter = Filter::new(
+        let filter = Filter::new(
             metric_names,
             config.handshake_cookie_unverified_rate_limit,
             config.handshake_cookie_verified_rate_limit,
@@ -86,10 +86,6 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             config.ip_history_capacity,
             config.total_transport_sessions,
             config.max_pending_accepted_sessions,
-        );
-        filter.configure_priority_rate(
-            config.priority_ip_rate_limit_window,
-            config.priority_ip_rate_limit_burst,
         );
         let local_serialized_public = CompressedPublicKey::from(&local_static_public);
         debug!(local_public_key=?local_serialized_public, "initialized manager");
@@ -934,11 +930,9 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         Ok(())
     }
 
-    /// Prioritizes cookie-verified handshakes at the supplied IPs and reserves
-    /// session capacity for the supplied authenticated public keys.
-    pub fn set_validator_priority(&mut self, keys: HashSet<PubKey>, ips: HashSet<IpAddr>) {
+    /// Reserves session capacity for validators by authenticated public key.
+    pub fn set_validator_priority(&mut self, keys: HashSet<PubKey>) {
         self.state.set_prioritized_keys(keys);
-        self.filter.set_prioritized_ips(ips);
     }
 
     /// Disconnects and removes all sessions with the given public key.

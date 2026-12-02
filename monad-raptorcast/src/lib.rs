@@ -51,7 +51,7 @@ use monad_peer_discovery::{
     driver::{PeerDiscoveryDriver, PeerDiscoveryEmit},
     message::PeerDiscoveryMessage,
     mock::{NopDiscovery, NopDiscoveryBuilder},
-    peers_table::{PeerChange, PeerNotification, PeerSnapshot, PeersWatcher},
+    peers_table::{PeerChange, PeerNotification, PeersWatcher},
     MonadNameRecord, NameRecord, PeerDiscoveryAlgo, PeerDiscoveryEvent,
 };
 use monad_peer_score::IdentityScore;
@@ -337,8 +337,8 @@ where
                     snapshot.validators().map(|(key, _)| NodeId::new(key)),
                 );
             }
-            let (keys, ips) = Self::validator_priority(snapshot);
-            this.set_wireauth_validator_priority(keys, ips);
+            let keys = snapshot.validators().map(|(key, _)| key).collect();
+            this.set_wireauth_validator_priority(keys);
         }
         this
     }
@@ -406,36 +406,14 @@ where
         if self.peer_updates.is_some() {
             return;
         }
-        let driver = self.peer_discovery_driver.lock().unwrap();
-        let mut keys = HashSet::new();
-        let mut ips = HashSet::new();
-        for epoch in [self.current_epoch, self.current_epoch + Epoch(1)] {
-            let Some(validators) = self.epoch_validators.get(&epoch) else {
-                continue;
-            };
-            for validator in validators
-                .get_members()
-                .keys()
-                .filter(|id| **id != self.self_id)
-            {
-                keys.insert(validator.pubkey());
-                ips.extend(driver.get_ip(validator));
-            }
-        }
-        drop(driver);
-        self.set_wireauth_validator_priority(keys, ips);
-    }
-
-    fn validator_priority(
-        snapshot: &PeerSnapshot<CertificateSignaturePubKey<ST>>,
-    ) -> (HashSet<CertificateSignaturePubKey<ST>>, HashSet<IpAddr>) {
-        let mut keys = HashSet::new();
-        let mut ips = HashSet::new();
-        for (key, ip) in snapshot.validators() {
-            keys.insert(key);
-            ips.extend(ip);
-        }
-        (keys, ips)
+        let keys = [self.current_epoch, self.current_epoch + Epoch(1)]
+            .into_iter()
+            .filter_map(|epoch| self.epoch_validators.get(&epoch))
+            .flat_map(|validators| validators.get_members().keys())
+            .filter(|id| **id != self.self_id)
+            .map(NodeId::pubkey)
+            .collect();
+        self.set_wireauth_validator_priority(keys);
     }
 
     fn poll_peer_updates(&mut self, cx: &mut Context<'_>) {
@@ -466,11 +444,7 @@ where
                             }
                             _ => None,
                         });
-                    priority_changed |= changed_validators.clone().next().is_some()
-                        || batch.changes.iter().any(|change| {
-                            matches!(change, PeerChange::NameRecordChanged { roles, previous, current, .. }
-                                if roles.is_validator() && previous.as_ref().map(NameRecord::ip) != current.as_ref().map(NameRecord::ip))
-                        });
+                    priority_changed |= changed_validators.clone().next().is_some();
                     if let Some(transport) = self.direct_udp_transport.as_mut() {
                         transport
                             .update_dedicated_identities(changed_validators, &|id: &NodeId<_>| {
@@ -492,20 +466,20 @@ where
             }
         }
         if priority_changed {
-            let (keys, ips) = Self::validator_priority(updates.snapshot());
-            self.set_wireauth_validator_priority(keys, ips);
+            let keys = updates
+                .snapshot()
+                .validators()
+                .map(|(key, _)| key)
+                .collect();
+            self.set_wireauth_validator_priority(keys);
         }
     }
 
-    fn set_wireauth_validator_priority(
-        &mut self,
-        keys: HashSet<CertificateSignaturePubKey<ST>>,
-        ips: HashSet<IpAddr>,
-    ) {
+    fn set_wireauth_validator_priority(&mut self, keys: HashSet<CertificateSignaturePubKey<ST>>) {
         if let Some(transport) = self.direct_udp_transport.as_mut() {
-            transport.set_validator_priority(keys.clone(), ips.clone());
+            transport.set_validator_priority(keys.clone());
         }
-        self.udp_socket.set_validator_priority(keys, ips);
+        self.udp_socket.set_validator_priority(keys);
     }
 
     // Used only in tests
@@ -1478,25 +1452,10 @@ where
                                 "RaptorCastPrimary rx deserialized PeerDiscoveryMessage: {:?}",
                                 peer_disc_message
                             );
-                            let mut driver = this.peer_discovery_driver.lock().unwrap();
-                            let previous_ip = if this.peer_updates.is_none() {
-                                driver.get_ip(&from)
-                            } else {
-                                None
-                            };
-                            driver.update(peer_disc_message.event_with_source(from, src_addr));
-                            let ip_changed =
-                                this.peer_updates.is_none() && driver.get_ip(&from) != previous_ip;
-                            drop(driver);
-
-                            if ip_changed
-                                && [this.current_epoch, this.current_epoch + Epoch(1)]
-                                    .iter()
-                                    .filter_map(|epoch| this.epoch_validators.get(epoch))
-                                    .any(|validators| validators.get_members().contains_key(&from))
-                            {
-                                this.update_wireauth_validator_priority();
-                            }
+                            this.peer_discovery_driver
+                                .lock()
+                                .unwrap()
+                                .update(peer_disc_message.event_with_source(from, src_addr));
                         }
                         InboundRouterMessage::FullNodesGroup(full_nodes_group_message) => {
                             trace!(

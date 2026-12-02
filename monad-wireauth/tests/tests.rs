@@ -1613,7 +1613,7 @@ impl LimitPeer {
 }
 
 #[test]
-fn test_validator_capacity_is_independent_of_ip_priority() {
+fn test_validator_capacity_is_reserved_by_public_key() {
     let retry_delay = Duration::from_secs(1);
     let peer_config = Config {
         initiation_timeout: retry_delay,
@@ -1629,15 +1629,15 @@ fn test_validator_capacity_is_independent_of_ip_priority() {
     );
     let mut ordinary = LimitPeer::new("192.0.2.2:8001", Config::default());
     let mut validator = LimitPeer::new("192.0.2.3:8001", peer_config.clone());
-    let mut peer_at_known_ip = LimitPeer::new("192.0.2.4:8001", peer_config);
-    responder.api.set_validator_priority(
-        HashSet::from([validator.public_key]),
-        HashSet::from([peer_at_known_ip.addr.ip()]),
-    );
+    let mut ordinary_at_same_ip = LimitPeer::new("192.0.2.3:8002", peer_config);
+    responder
+        .api
+        .set_validator_priority(HashSet::from([validator.public_key]));
 
     // The ordinary peer fills the one slot outside the four-slot validator reserve.
     ordinary.establish(&mut responder).unwrap();
-    for peer in [&mut validator, &mut peer_at_known_ip] {
+    let initial_filter_passes = responder.metric(DEFAULT_METRICS.filter_pass);
+    for peer in [&mut validator, &mut ordinary_at_same_ip] {
         peer.api
             .connect(responder.public_key, responder.addr, 1)
             .unwrap();
@@ -1651,9 +1651,12 @@ fn test_validator_capacity_is_independent_of_ip_priority() {
     assert!(responder.api.is_connected_public_key(&validator.public_key));
     assert!(!responder
         .api
-        .has_any_session_by_public_key(&peer_at_known_ip.public_key));
+        .has_any_session_by_public_key(&ordinary_at_same_ip.public_key));
     assert_eq!(responder.metric(DEFAULT_METRICS.enqueued_cookie_reply), 2);
-    assert_eq!(responder.metric(DEFAULT_METRICS.filter_priority_pass), 1);
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.filter_pass),
+        initial_filter_passes + 2
+    );
     assert_eq!(
         responder.metric(DEFAULT_METRICS.state_transport_sessions),
         2

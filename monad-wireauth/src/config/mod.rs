@@ -62,10 +62,6 @@ pub struct Config {
     pub ip_rate_limit_burst: NonZeroU32,
     /// lru cache size for tracking recent cookie-valid handshake requests per ip
     pub ip_history_capacity: usize,
-    /// Refill interval for the independent handshake budget of each prioritized IP.
-    pub priority_ip_rate_limit_window: Duration,
-    /// Maximum burst of cookie-verified handshakes per prioritized IP.
-    pub priority_ip_rate_limit_burst: NonZeroU32,
     /// Hard cap on established transports, including the reserve for validator keys.
     pub total_transport_sessions: usize,
     /// max concurrent accepted handshakes waiting for the first authenticated packet
@@ -115,8 +111,6 @@ impl Default for Config {
             ip_rate_limit_window: Duration::from_secs(10),
             ip_rate_limit_burst: NonZeroU32::new(4).unwrap(),
             ip_history_capacity: 1_000_000,
-            priority_ip_rate_limit_window: Duration::from_secs(2),
-            priority_ip_rate_limit_burst: NonZeroU32::new(4).unwrap(),
             total_transport_sessions: 40_000,
             max_pending_accepted_sessions: 20_000,
             // TODO(dshulyak): decrease this limit to account for the risk of filling all allowed buffers.
