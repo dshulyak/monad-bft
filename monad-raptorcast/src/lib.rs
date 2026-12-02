@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future as _,
     marker::PhantomData,
     net::{IpAddr, SocketAddr, SocketAddrV4},
@@ -276,13 +276,11 @@ where
         let secondary_message_builder = OwnedMessageBuilder::new(config.shared_key.clone())
             .segment_size(segment_size)
             .redundancy(secondary_redundancy);
-        let (peer_discovery_metrics, peer_updates) = {
+        let (peer_discovery_metrics, peer_table) = {
             let driver = peer_discovery_driver.lock().unwrap();
-            (
-                driver.metrics().clone(),
-                driver.peers_table().map(|table| table.watch()),
-            )
+            (driver.metrics().clone(), driver.peers_table())
         };
+        let peer_updates = peer_table.as_ref().map(|table| table.watch());
 
         let udp_state = udp::UdpState::new(
             self_id,
@@ -330,13 +328,23 @@ where
             peer_discovery_metrics,
             _phantom: PhantomData,
         };
-        if let Some(updates) = this.peer_updates.as_ref() {
-            let snapshot = updates.snapshot();
+        if let Some(table) = peer_table {
+            let table = Arc::new(table);
+            this.udp_socket.set_peer_table(table.clone());
             if let Some(transport) = this.direct_udp_transport.as_mut() {
-                transport.set_dedicated_identities(
-                    snapshot.validators().map(|(key, _)| NodeId::new(key)),
-                );
+                transport.set_peer_table(table);
             }
+        }
+        if let (Some(updates), Some(transport)) = (
+            this.peer_updates.as_ref(),
+            this.direct_udp_transport.as_mut(),
+        ) {
+            transport.set_dedicated_identities(
+                updates
+                    .snapshot()
+                    .validators()
+                    .map(|(key, _)| NodeId::new(key)),
+            );
         }
         this
     }
@@ -399,10 +407,27 @@ where
         }
     }
 
+    fn update_wireauth_validator_priority(&mut self) {
+        // Discovery implementations with a table publish to the subscription.
+        if self.peer_updates.is_some() {
+            return;
+        }
+        let keys = [self.current_epoch, self.current_epoch + Epoch(1)]
+            .into_iter()
+            .filter_map(|epoch| self.epoch_validators.get(&epoch))
+            .flat_map(|validators| validators.get_members().keys())
+            .filter(|id| **id != self.self_id)
+            .map(NodeId::pubkey)
+            .collect();
+        self.set_wireauth_validator_priority(keys);
+    }
+
     fn poll_peer_updates(&mut self, cx: &mut Context<'_>) {
         let Some(updates) = self.peer_updates.as_mut() else {
             return;
         };
+        let mut priority_changes = Vec::new();
+        let mut resynced = false;
         for index in 0..PEER_UPDATE_POLL_QUOTA {
             let Poll::Ready(Some(update)) = updates.poll_next_unpin(cx) else {
                 break;
@@ -410,6 +435,17 @@ where
             let snapshot = updates.snapshot();
             match update {
                 PeerNotification::Changed(batch) => {
+                    priority_changes.extend(batch.changes.iter().filter_map(
+                        |change| match change {
+                            PeerChange::Added { key, role, .. }
+                            | PeerChange::Removed { key, role, .. }
+                                if role.is_prioritized() =>
+                            {
+                                Some(*key)
+                            }
+                            _ => None,
+                        },
+                    ));
                     let is_validator = |key| {
                         snapshot
                             .peers
@@ -434,6 +470,7 @@ where
                     }
                 }
                 PeerNotification::Resynced => {
+                    resynced = true;
                     if let Some(transport) = self.direct_udp_transport.as_mut() {
                         transport.set_dedicated_identities(
                             snapshot.validators().map(|(key, _)| NodeId::new(key)),
@@ -445,6 +482,20 @@ where
                 cx.waker().wake_by_ref();
             }
         }
+        if resynced || !priority_changes.is_empty() {
+            let changed_keys = (!resynced).then_some(priority_changes.as_slice());
+            self.udp_socket.peer_priority_changed(changed_keys);
+            if let Some(transport) = self.direct_udp_transport.as_mut() {
+                transport.peer_priority_changed(changed_keys);
+            }
+        }
+    }
+
+    fn set_wireauth_validator_priority(&mut self, keys: HashSet<CertificateSignaturePubKey<ST>>) {
+        if let Some(transport) = self.direct_udp_transport.as_mut() {
+            transport.set_validator_priority(keys.clone());
+        }
+        self.udp_socket.set_validator_priority(keys);
     }
 
     // Used only in tests
@@ -1108,6 +1159,7 @@ where
                         .lock()
                         .unwrap()
                         .update(PeerDiscoveryEvent::UpdateCurrentRound { round, epoch });
+                    self.update_wireauth_validator_priority();
                 }
                 RouterCommand::AddEpochValidatorSet {
                     epoch,
@@ -1150,6 +1202,7 @@ where
                             validators: validator_set.iter().map(|(id, _)| *id).collect(),
                         },
                     );
+                    self.update_wireauth_validator_priority();
                 }
                 RouterCommand::Publish { target, message } => {
                     self.handle_publish(target, message, UdpPriority::Regular, self_id);
@@ -1257,6 +1310,7 @@ where
                             prioritized_full_nodes: prioritized_full_nodes.into_iter().collect(),
                         },
                     );
+                    self.update_wireauth_validator_priority();
                 }
                 RouterCommand::GetFullNodes => {
                     let full_nodes = self.dedicated_full_nodes.clone();

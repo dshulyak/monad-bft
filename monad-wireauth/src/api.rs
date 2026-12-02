@@ -14,14 +14,16 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
 use monad_executor::{ExecutorMetrics, ExecutorMetricsChain};
 use monad_secp::PubKey;
+use monad_types::peer_priority::PeerPriorityReader;
 use tracing::{debug, error, instrument, trace, warn, Level};
 use zerocopy::IntoBytes;
 
@@ -76,17 +78,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             config.cookie_refresh_duration,
         );
 
-        let filter = Filter::new(
-            metric_names,
-            config.handshake_cookie_unverified_rate_limit,
-            config.handshake_cookie_verified_rate_limit,
-            config.handshake_rate_reset_interval,
-            config.ip_rate_limit_window,
-            config.ip_rate_limit_burst,
-            config.ip_history_capacity,
-            config.total_transport_sessions,
-            config.max_pending_accepted_sessions,
-        );
+        let filter = Filter::new(metric_names, &config);
         let local_serialized_public = CompressedPublicKey::from(&local_static_public);
         debug!(local_public_key=?local_serialized_public, "initialized manager");
         Self {
@@ -140,22 +132,13 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             .set(self.packet_queue.len() as u64);
     }
 
-    /// Returns the next deadline.
+    /// Returns the next session timer deadline, if any.
     #[instrument(level = Level::TRACE, skip(self), fields(local_public_key = ?self.local_serialized_public))]
     pub fn next_deadline(&self) -> Option<Instant> {
-        let session_deadline = self.timers.iter().next().map(|&(deadline, _)| deadline);
-
-        let filter_deadline = self.filter.next_reset_time();
-
-        let deadline = match session_deadline {
-            Some(sd) => sd.min(filter_deadline),
-            None => filter_deadline,
-        };
-
-        Some(
+        self.timers.first().map(|&(deadline, _)| {
             self.context
-                .convert_duration_since_start_to_deadline(deadline),
-        )
+                .convert_duration_since_start_to_deadline(deadline)
+        })
     }
 
     fn insert_timer(&mut self, timer: Duration, session_id: SessionIndex) {
@@ -180,7 +163,6 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         self.metrics.gauge(self.metric_names.api_tick).inc();
         let duration_since_start = self.context.duration_since_start();
 
-        self.filter.tick(duration_since_start);
         let max_expired_timers_per_tick = self.config.max_expired_timers_per_tick;
 
         let has_expired_timer = self
@@ -416,21 +398,30 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     ) -> Result<()> {
         let remote_public_key = transport.remote_public_key;
         let remote_addr = transport.remote_addr;
-        if let Err(err) = self.state.insert_transport(session_id, transport) {
-            match &err {
-                Error::TooManyTransportSessions { .. } => self
-                    .metrics
-                    .gauge(self.metric_names.error_transport_session_limit)
-                    .inc(),
-                Error::TooManyEstablishedPeersForIp { .. } => self
-                    .metrics
-                    .gauge(self.metric_names.error_established_peer_limit)
-                    .inc(),
-                _ => {}
+        match self.state.insert_transport(session_id, transport) {
+            Ok(Some(timer)) => {
+                self.timers.remove(&timer);
+                self.metrics
+                    .gauge(self.metric_names.state_timers_size)
+                    .set(self.timers.len() as u64);
             }
-            self.state
-                .terminate_session(session_id, &remote_public_key, remote_addr);
-            return Err(err);
+            Ok(None) => {}
+            Err(err) => {
+                match &err {
+                    Error::TooManyTransportSessions { .. } => self
+                        .metrics
+                        .gauge(self.metric_names.error_transport_session_limit)
+                        .inc(),
+                    Error::TooManyEstablishedPeersForIp { .. } => self
+                        .metrics
+                        .gauge(self.metric_names.error_established_peer_limit)
+                        .inc(),
+                    _ => {}
+                }
+                self.state
+                    .terminate_session(session_id, &remote_public_key, remote_addr);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -512,6 +503,13 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                 })?;
 
         let remote_key = validated_init.remote_public_key;
+        if self
+            .state
+            .ordinary_transport_full(self.config.total_transport_sessions)
+            && !self.state.is_prioritized(&remote_key)
+        {
+            return Ok(());
+        }
         if self
             .state
             .get_max_timestamp(&remote_key)
@@ -919,6 +917,20 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         Ok(())
     }
 
+    /// Supplies priority for callers without a peer table.
+    pub fn set_validator_priority(&mut self, keys: HashSet<PubKey>) {
+        self.state.set_peer_priority(Arc::new(keys));
+    }
+
+    pub fn set_peer_table(&mut self, table: Arc<dyn PeerPriorityReader<PubKey>>) {
+        self.state.set_peer_priority(table);
+    }
+
+    /// Updates accounting for the changed keys. A resync checks every established peer.
+    pub fn peer_priority_changed(&mut self, changed_keys: Option<&[PubKey]>) {
+        self.state.refresh_peer_priorities(changed_keys);
+    }
+
     /// Disconnects and removes all sessions with the given public key.
     #[instrument(level = Level::TRACE, skip(self, public_key), fields(local_public_key = ?self.local_serialized_public))]
     pub fn disconnect(&mut self, public_key: &monad_secp::PubKey) {
@@ -1127,7 +1139,7 @@ mod tests {
 
         // Start with a full cache, so this tests eviction pressure rather than unused
         // space. Only this historical-cache fixture bypasses the API. All handshakes,
-        // cookie deliveries, rate-limit resets and the honest retry below use the API.
+        // cookie deliveries and the honest retry below use the API.
         // Share only immutable attacker identities across cases to avoid regenerating
         // hundreds of thousands of keys. Each case has independent API/cache state.
         static ATTACKERS: std::sync::OnceLock<Vec<monad_secp::KeyPair>> =
@@ -1145,9 +1157,7 @@ mod tests {
             api.state.store_cookie(public, [0; 16]);
         }
 
-        // Obtain the honest cookie from a real peer that requires cookies. Begin just
-        // before a rate-limit reset to exercise the extra boundary burst in 10 seconds.
-        context.advance_time(Duration::from_millis(900));
+        // Obtain the honest cookie from a real peer that requires cookies.
         let honest_context = TestContext::new();
         let honest_key = monad_secp::KeyPair::generate(&mut rng);
         let honest_public = honest_key.pubkey();
@@ -1177,14 +1187,12 @@ mod tests {
         let mut replay_deliveries = 0;
         let mut saved_replies = Vec::new();
         let mut attempted_peers = 0;
-        let batch_size = attackers.len().div_ceil(11);
+        // Space batches so the unsafe 30,000/sec configurations can admit a full
+        // batch while all ten batches finish before the honest retry.
+        let batch_size = attackers.len().div_ceil(10);
         for (batch, peers) in attackers.chunks(batch_size).enumerate() {
             if batch > 0 {
-                context.advance_time(if batch == 1 {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_secs(1)
-                });
+                context.advance_time(Duration::from_secs(1));
                 api.tick();
                 assert!(
                     api.next_packet().is_none(),
@@ -1286,7 +1294,7 @@ mod tests {
 
         // Do not look up the honest cookie while flooding: that would refresh its
         // recency and mask eviction. Check the actual retry packet at exactly 10s.
-        context.advance_time(Duration::from_millis(900));
+        context.advance_time(Duration::from_secs(1));
         honest_context.advance_time(config.session_timeout);
         assert_eq!(
             context.duration_since_start() - cookie_received_at,
@@ -1312,10 +1320,6 @@ mod tests {
         }
         assert_eq!(response_bytes[0], TYPE_HANDSHAKE_RESPONSE);
         let response = <&HandshakeResponse>::try_from(response_bytes.as_ref()).unwrap();
-        // The attack may have exhausted the local unverified budget; use its next
-        // reset to complete the handshake without another cookie round trip.
-        context.advance_time(Duration::from_millis(100));
-        api.tick();
         dispatch(&mut api, response, honest_addr);
         assert!(api.is_connected_public_key(&honest_public));
     }

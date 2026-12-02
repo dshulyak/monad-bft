@@ -22,30 +22,28 @@ session management layer:
 
 high-level api with dos protection:
 
-the filter operates using two global handshake rate limits plus transport and pending session caps:
+The handshake filter applies separate global limits to cookie-verified and
+unverified handshakes, along with transport and pending session caps.
 
 | condition | action |
 |-----------|--------|
-| cookie invalid and handshakes >= `handshake_cookie_unverified_rate_limit` | send cookie reply |
-| cookie valid and handshakes >= `handshake_cookie_verified_rate_limit` | drop request |
+| cookie invalid and global unverified budget exhausted | send cookie reply |
+| cookie valid and global verified budget exhausted | drop request |
 | cookie valid and the same ip has exhausted its handshake token bucket | drop request |
-| transport sessions >= `total_transport_sessions` | drop request |
-| new handshake initiation and pending accepted sessions >= `max_pending_accepted_sessions` | drop request |
+| ordinary transport capacity exhausted and no keys are prioritized | drop request |
+| new handshake initiation at the shared pending limit | drop request |
+| ordinary transport capacity exhausted and a prioritized key could qualify, without a valid cookie | send cookie reply |
 | otherwise | accept request |
 
 defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_rate_limit_burst`=4, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
 
-the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
+The `total_transport_sessions` limit counts ordinary established transports and is enforced at promotion. The per-IP allowance also counts ordinary public keys. Each ordinary key with an established session may reuse its allowance at the same IP. The allowance is released when its last ordinary transport at that IP closes.
 
-Allowing an existing identity through at capacity does not admit another peer. The
-session table is keyed by public key across all sockets and retains only the current
-and previous transport for each role (initiator and responder). Promoting a third
-session in one role evicts that role's oldest session immediately; this bound does
-not depend on timeout cleanup. Repeated handshakes or UDP port changes therefore
-cannot grow one key beyond four established sessions. With eight peer identities
-per IP, the bound is 8 × 2 roles × 2 sessions = 32 established sessions. A ninth
-identity is rejected after authentication. Pending sessions remain subject to their
-separate accepted and initiated admission budgets.
+WireAuth tracks prioritized transports separately. Each peer keeps up to two transports in each role (initiator and responder) across all sockets in the WireAuth instance. Promoting a third in one role immediately replaces that peer's previous transport in the same role. Prioritized admission uses those per-key slots. With the default limit of eight ordinary keys per IP, the ordinary bound is 32 transports per IP.
+
+WireAuth reads priority directly from the shared DashMap. RaptorCast forwards peer table membership updates so WireAuth can reclassify existing transports for the affected keys. Current and next epoch validators and configured bootnodes can qualify for priority. Existing transports follow their key's current priority. If a demotion takes ordinary occupancy over a cap, existing transports continue and new ordinary admissions that would increase occupancy wait for capacity to free up.
+
+Cookie-verified handshakes use the same global and per-IP rate limits across identities. Accepted and initiated pending handshakes have separate shared admission budgets. Responses may complete existing pending sessions when either pending budget is full, subject to the other filters.
 
 The accepted budget applies to new incoming initiations; the initiated budget applies to explicit connect calls. Timer-driven retries and rekeys still bypass the initiated budget (see the TODO in `API::tick`).
 
@@ -180,19 +178,20 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `rekey_interval` | Duration | 6h | time before initiating new handshake to rotate keys |
 | `rekey_jitter` | Duration | 60s | randomization to avoid synchronized rekey storms |
 | `max_session_duration` | Duration | 6h5m | absolute session lifetime regardless of activity (forces rekey) |
-| `handshake_cookie_unverified_rate_limit` | u64 | 500 | max handshake initiations per second without a valid cookie |
-| `handshake_cookie_verified_rate_limit` | u64 | 1000 | max handshake initiations per second with a valid cookie |
-| `handshake_rate_reset_interval` | Duration | 1s | window for handshake rate limiting |
-| `connect_rate_limit` | u64 | 300 | max outbound connect attempts per second (dos protection) |
-| `connect_rate_reset_interval` | Duration | 1s | window for outbound connect rate limiting |
+| `handshake_cookie_unverified_rate_limit` | u64 | 500 | handshake quota per period and maximum burst without a valid cookie |
+| `handshake_cookie_verified_rate_limit` | u64 | 1000 | handshake quota per window and maximum burst with a valid cookie |
+| `handshake_rate_reset_interval` | Duration | 1s | window for both global inbound handshake quotas |
+| `connect_rate_limit` | u64 | 300 | maximum outbound connect attempts per reset interval |
+| `connect_rate_reset_interval` | Duration | 1s | fixed window for outbound connect rate limiting |
 | `cookie_refresh_duration` | Duration | 120s | cookie validity period (responder rotates cookie key) |
-| `ip_rate_limit_window` | Duration | 10s | time to replenish one cookie-valid handshake token per ip; zero disables the limit |
+| `ip_rate_limit` | NonZeroU32 | 1 | per-IP cookie-verified handshake quota per window |
+| `ip_rate_limit_window` | Duration | 10s | per-IP cookie-verified handshake window. Zero disables the limit. |
 | `ip_rate_limit_burst` | NonZeroU32 | 4 | maximum cookie-valid handshake tokens per ip, initially available in full |
 | `ip_history_capacity` | usize | 1000000 | lru cache size for tracking recent verified handshake requests per ip |
-| `total_transport_sessions` | usize | 40000 | maximum established transport sessions; also drop handshakes at this threshold |
+| `total_transport_sessions` | usize | 40000 | admission limit for ordinary established transports |
 | `max_pending_accepted_sessions` | usize | 20000 | max accepted handshakes waiting for the first authenticated packet |
 | `max_pending_initiated_sessions` | usize | 1000 | admission limit for initiated handshakes; retries and rekeys currently bypass it |
-| `max_established_peers_per_ip` | usize | 8 | limit distinct established peer public keys from a single ip |
+| `max_established_peers_per_ip` | usize | 8 | limit distinct ordinary established peer public keys from a single IP |
 | `psk` | [u8; 32] | zeros | optional pre-shared key mixed into handshake for additional auth |
 | `max_buffered_bytes_per_session` | usize | 2097152 | max bytes of buffered messages per initiated session (2 MiB) |
 | `gc_idle_timeout` | Duration | 120s | idle time without useful data before session is garbage collected (keepalives don't reset) |

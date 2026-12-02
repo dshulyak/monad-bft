@@ -13,11 +13,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{convert::TryFrom, net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::HashSet, convert::TryFrom, net::SocketAddr, sync::Arc, time::Instant};
 
 use bytes::Bytes;
 use monad_crypto::certificate_signature::PubKey;
 use monad_executor::ExecutorMetricsChain;
+use monad_types::peer_priority::PeerPriorityReader;
 use monad_wireauth::messages::{DataPacketHeader, Packet};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -27,6 +28,12 @@ pub trait AuthenticationProtocol {
     type Header: IntoBytes + Immutable;
 
     const HEADER_SIZE: u16;
+
+    fn set_validator_priority(&mut self, _keys: HashSet<Self::PublicKey>) {}
+
+    fn set_peer_table(&mut self, _table: Arc<dyn PeerPriorityReader<Self::PublicKey>>) {}
+
+    fn peer_priority_changed(&mut self, _changed_keys: Option<&[Self::PublicKey]>) {}
 
     fn connect(
         &mut self,
@@ -111,6 +118,18 @@ impl AuthenticationProtocol for WireAuthProtocol {
     type Header = monad_wireauth::messages::DataPacketHeader;
 
     const HEADER_SIZE: u16 = DataPacketHeader::SIZE as u16;
+
+    fn set_validator_priority(&mut self, keys: HashSet<Self::PublicKey>) {
+        self.api.set_validator_priority(keys);
+    }
+
+    fn set_peer_table(&mut self, table: Arc<dyn PeerPriorityReader<Self::PublicKey>>) {
+        self.api.set_peer_table(table);
+    }
+
+    fn peer_priority_changed(&mut self, changed_keys: Option<&[Self::PublicKey]>) {
+        self.api.peer_priority_changed(changed_keys);
+    }
 
     fn connect(
         &mut self,

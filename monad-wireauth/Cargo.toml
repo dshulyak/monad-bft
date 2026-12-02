@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 monad-executor = { workspace = true }
 monad-secp = { workspace = true }
+monad-types = { workspace = true }
 
 aegis = { workspace = true }
 blake3 = { workspace = true }

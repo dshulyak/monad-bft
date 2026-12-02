@@ -13,11 +13,19 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{convert::TryFrom, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    convert::TryFrom,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use monad_types::peer_priority::PeerPriorityReader;
 use monad_wireauth::{
     messages::{DataPacketHeader, HandshakeInitiation, HandshakeResponse, Packet},
-    Config, Context, TestContext, API, DEFAULT_METRICS, DEFAULT_RETRY_ATTEMPTS, RETRY_ALWAYS,
+    Config, Context, Error, PublicKey, TestContext, API, DEFAULT_METRICS, DEFAULT_RETRY_ATTEMPTS,
+    RETRY_ALWAYS,
 };
 use secp256k1::rand::rng;
 use tracing_subscriber::EnvFilter;
@@ -362,34 +370,28 @@ fn test_connect_rate_limit() {
     let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
 
     let config = Config {
-        connect_rate_limit: 2,
-        connect_rate_reset_interval: Duration::from_secs(60),
+        connect_rate_limit: 3,
         ..Config::default()
     };
 
     let context = TestContext::new();
-    let context_clone = context.clone();
-    let mut peer1 = API::new(DEFAULT_METRICS, config, keypair1, context);
+    let mut peer1 = API::new(DEFAULT_METRICS, config, keypair1, context.clone());
+    let mut connect = || peer1.connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS);
 
-    peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
-    peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
+    context.advance_time(Duration::from_millis(900));
+    for _ in 0..3 {
+        connect().unwrap();
+    }
+    assert!(matches!(connect(), Err(Error::ConnectRateLimited { .. })));
 
-    let err = peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        monad_wireauth::Error::ConnectRateLimited { .. }
-    ));
-
-    context_clone.advance_time(Duration::from_secs(60));
-    peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
+    context.advance_time(Duration::from_millis(99));
+    assert!(matches!(connect(), Err(Error::ConnectRateLimited { .. })));
+    context.advance_time(Duration::from_millis(1));
+    for _ in 0..3 {
+        connect().unwrap();
+    }
+    context.advance_time(Duration::from_millis(500));
+    assert!(matches!(connect(), Err(Error::ConnectRateLimited { .. })));
 }
 
 #[test]
@@ -529,15 +531,11 @@ fn test_filter_drop_rate_limit() {
 #[test]
 fn test_next_deadline() {
     init_tracing();
-    let (mut peer1, _, peer1_ctx, config) = create_manager();
+    let (mut peer1, _, peer1_ctx, _) = create_manager();
     let (_, peer2_pubkey, _, _) = create_manager();
     let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
 
-    // 1. create manager and verify initial filter reset deadline
-    let initial_deadline = peer1.next_deadline();
-    let expected_filter_deadline =
-        peer1_ctx.convert_duration_since_start_to_deadline(config.handshake_rate_reset_interval);
-    assert_eq!(initial_deadline, Some(expected_filter_deadline));
+    assert_eq!(peer1.next_deadline(), None);
 
     // 2. initiate connection and verify session deadline is set
     peer1
@@ -569,30 +567,7 @@ fn test_next_deadline() {
 }
 
 #[test]
-fn test_next_deadline_includes_filter_reset() {
-    init_tracing();
-    let mut rng = rng();
-    // 1. create manager with custom filter reset interval (5 seconds)
-    let filter_reset_interval = Duration::from_secs(5);
-    let config = Config {
-        handshake_rate_reset_interval: filter_reset_interval,
-        ..Config::default()
-    };
-
-    let peer_keypair = monad_secp::KeyPair::generate(&mut rng);
-    let peer_ctx = TestContext::new();
-    let peer = API::new(DEFAULT_METRICS, config, peer_keypair, peer_ctx.clone());
-
-    // 2. verify next_deadline returns filter reset deadline
-    let deadline = peer.next_deadline();
-    assert!(deadline.is_some());
-    let expected_deadline =
-        peer_ctx.convert_duration_since_start_to_deadline(filter_reset_interval);
-    assert_eq!(deadline.unwrap(), expected_deadline);
-}
-
-#[test]
-fn test_next_deadline_returns_minimum_of_session_and_filter() {
+fn test_next_deadline_returns_session_keepalive() {
     init_tracing();
     let mut rng = rng();
     let config = Config::default();
@@ -1610,6 +1585,135 @@ impl LimitPeer {
             .unwrap()
             .1
     }
+}
+
+#[test]
+fn test_peer_table_priority_uses_independent_established_capacity() {
+    #[derive(Default)]
+    struct TestPeerTable(Mutex<HashSet<PublicKey>>);
+
+    impl PeerPriorityReader<PublicKey> for TestPeerTable {
+        fn is_prioritized(&self, key: &PublicKey) -> bool {
+            self.0.lock().unwrap().contains(key)
+        }
+
+        fn prioritized_count(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    let retry_delay = Duration::from_secs(1);
+    let peer_config = Config {
+        initiation_timeout: retry_delay,
+        session_timeout_jitter: Duration::ZERO,
+        ..Config::default()
+    };
+    let mut responder = LimitPeer::new(
+        "192.0.2.1:8001",
+        Config {
+            total_transport_sessions: 1,
+            max_established_peers_per_ip: 1,
+            ..Config::default()
+        },
+    );
+    let mut ordinary = LimitPeer::new("192.0.2.3:8000", Config::default());
+    let mut validator = LimitPeer::new("192.0.2.3:8001", peer_config.clone());
+    let mut ordinary_at_same_ip = LimitPeer::new("192.0.2.3:8002", peer_config);
+    let table = Arc::new(TestPeerTable::default());
+    responder.api.set_peer_table(table.clone());
+    table.0.lock().unwrap().insert(validator.public_key);
+
+    // The ordinary peer fills both ordinary limits before the validator connects.
+    ordinary.establish(&mut responder).unwrap();
+    let initial_filter_passes = responder.metric(DEFAULT_METRICS.filter_pass);
+    for peer in [&mut ordinary_at_same_ip, &mut validator] {
+        peer.api
+            .connect(responder.public_key, responder.addr, 1)
+            .unwrap();
+        peer.exchange(&mut responder);
+        peer.context.advance_time(retry_delay);
+        responder.context.advance_time(retry_delay);
+        peer.api.tick();
+        peer.exchange(&mut responder);
+    }
+
+    assert!(responder.api.is_connected_public_key(&validator.public_key));
+    assert!(!responder
+        .api
+        .has_any_session_by_public_key(&ordinary_at_same_ip.public_key));
+    assert_eq!(responder.metric(DEFAULT_METRICS.enqueued_cookie_reply), 2);
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.filter_pass),
+        initial_filter_passes + 2
+    );
+    assert!(responder.api.is_connected_public_key(&ordinary.public_key));
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.state_transport_sessions),
+        2
+    );
+    assert_eq!(responder.metric(DEFAULT_METRICS.state_allocated_indices), 2);
+
+    table.0.lock().unwrap().remove(&validator.public_key);
+    responder.api.disconnect(&validator.public_key);
+    responder
+        .api
+        .peer_priority_changed(Some(&[validator.public_key]));
+    assert!(responder.api.is_connected_public_key(&ordinary.public_key));
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.state_transport_sessions),
+        1
+    );
+}
+
+#[test]
+fn test_prioritized_handshake_respects_shared_pending_capacity() {
+    let mut responder = LimitPeer::new(
+        "192.0.2.1:8001",
+        Config {
+            max_pending_accepted_sessions: 1,
+            ..Config::default()
+        },
+    );
+    let mut ordinary = LimitPeer::new("192.0.2.2:8001", Config::default());
+    let mut validator = LimitPeer::new("192.0.2.3:8001", Config::default());
+    responder
+        .api
+        .set_validator_priority(HashSet::from([validator.public_key]));
+    ordinary
+        .api
+        .connect(responder.public_key, responder.addr, 0)
+        .unwrap();
+    responder
+        .receive(
+            collect::<HandshakeInitiation>(&mut ordinary.api),
+            ordinary.addr,
+        )
+        .unwrap();
+    let _ = collect::<HandshakeResponse>(&mut responder.api);
+
+    validator
+        .api
+        .connect(responder.public_key, responder.addr, 0)
+        .unwrap();
+    responder
+        .receive(
+            collect::<HandshakeInitiation>(&mut validator.api),
+            validator.addr,
+        )
+        .unwrap();
+
+    assert!(responder.api.next_packet().is_none());
+    assert!(responder
+        .api
+        .has_any_session_by_public_key(&ordinary.public_key));
+    assert!(!responder
+        .api
+        .has_any_session_by_public_key(&validator.public_key));
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.state_responding_sessions),
+        1
+    );
+    assert_eq!(responder.metric(DEFAULT_METRICS.state_allocated_indices), 1);
 }
 
 #[rstest::rstest]

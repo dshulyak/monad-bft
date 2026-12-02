@@ -17,11 +17,14 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
+    sync::Arc,
     time::Duration,
 };
 
 use lru::LruCache;
 use monad_executor::ExecutorMetrics;
+use monad_secp::PubKey;
+use monad_types::peer_priority::PeerPriorityReader;
 
 use crate::{
     error::{Error, Result},
@@ -69,28 +72,72 @@ impl RoleSessions {
 
 #[derive(Default)]
 struct EstablishedSessions {
+    // Admission may observe a live priority change before its notification arrives.
+    prioritized: bool,
     initiator: RoleSessions,
     responder: RoleSessions,
 }
 
 impl EstablishedSessions {
     fn get_latest(&self) -> Option<SessionIndex> {
-        match (self.initiator.current, self.responder.current) {
-            (Some((id0, ts0)), Some((id1, ts1))) => {
-                if ts0 >= ts1 {
-                    Some(id0)
-                } else {
-                    Some(id1)
-                }
-            }
-            (Some((id, _)), None) => Some(id),
-            (None, Some((id, _))) => Some(id),
-            (None, None) => None,
-        }
+        latest_session(self.initiator.current, self.responder.current)
+    }
+
+    fn indices(&self) -> [Option<SessionIndex>; 4] {
+        [
+            self.initiator.current,
+            self.initiator.previous,
+            self.responder.current,
+            self.responder.previous,
+        ]
+        .map(|session| session.map(|(index, _)| index))
     }
 
     fn is_empty(&self) -> bool {
         self.initiator.is_empty() && self.responder.is_empty()
+    }
+}
+
+// Socket lookups track every peer using the address, in promotion order per role.
+#[derive(Default)]
+struct SocketSessions {
+    initiators: Vec<(SessionIndex, Duration)>,
+    responders: Vec<(SessionIndex, Duration)>,
+}
+
+impl SocketSessions {
+    fn sessions_mut(&mut self, is_initiator: bool) -> &mut Vec<(SessionIndex, Duration)> {
+        if is_initiator {
+            &mut self.initiators
+        } else {
+            &mut self.responders
+        }
+    }
+
+    fn get_latest(&self) -> Option<SessionIndex> {
+        latest_session(
+            self.initiators.last().copied(),
+            self.responders.last().copied(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.initiators.is_empty() && self.responders.is_empty()
+    }
+}
+
+fn latest_session(
+    initiator: Option<(SessionIndex, Duration)>,
+    responder: Option<(SessionIndex, Duration)>,
+) -> Option<SessionIndex> {
+    match (initiator, responder) {
+        (Some((id, initiator_time)), Some((_, responder_time)))
+            if initiator_time >= responder_time =>
+        {
+            Some(id)
+        }
+        (_, Some((id, _))) | (Some((id, _)), None) => Some(id),
+        (None, None) => None,
     }
 }
 
@@ -119,16 +166,19 @@ pub struct State<M = ()> {
     initiating_sessions: HashMap<SessionIndex, InitiatorState<M>>,
     responding_sessions: HashMap<SessionIndex, ResponderState>,
     transport_sessions: HashMap<SessionIndex, TransportState>,
-    cookies_by_public_key: LruCache<monad_secp::PubKey, [u8; 16]>,
-    last_established_session_by_public_key: HashMap<monad_secp::PubKey, EstablishedSessions>,
-    last_established_session_by_socket: HashMap<SocketAddr, EstablishedSessions>,
+    cookies_by_public_key: LruCache<PubKey, [u8; 16]>,
+    last_established_session_by_public_key: HashMap<PubKey, EstablishedSessions>,
+    last_established_session_by_socket: HashMap<SocketAddr, SocketSessions>,
     allocated_indices: HashSet<SessionIndex>,
     next_session_index: SessionIndex,
-    initiated_session_by_peer: HashMap<monad_secp::PubKey, SessionIndex>,
-    accepted_sessions_by_peer: BTreeSet<(monad_secp::PubKey, SessionIndex)>,
+    initiated_session_by_peer: HashMap<PubKey, SessionIndex>,
+    accepted_sessions_by_peer: BTreeSet<(PubKey, SessionIndex)>,
     ip_session_counts: HashMap<IpAddr, usize>,
-    // Count transports per (IP, public key); only the last removal frees a peer allowance.
-    established_peers_by_ip: HashMap<IpAddr, HashMap<monad_secp::PubKey, usize>>,
+    // The last ordinary transport for a key at an IP releases its allowance.
+    ordinary_peers_by_ip: HashMap<IpAddr, HashMap<PubKey, usize>>,
+    ordinary_transport_sessions: usize,
+    prioritized_transport_sessions: usize,
+    peer_priority: Option<Arc<dyn PeerPriorityReader<PubKey>>>,
     total_sessions: usize,
     max_transport_sessions: usize,
     max_established_peers_per_ip: usize,
@@ -166,7 +216,10 @@ impl<M> State<M> {
             initiated_session_by_peer: HashMap::new(),
             accepted_sessions_by_peer: BTreeSet::new(),
             ip_session_counts: HashMap::new(),
-            established_peers_by_ip: HashMap::new(),
+            ordinary_peers_by_ip: HashMap::new(),
+            ordinary_transport_sessions: 0,
+            prioritized_transport_sessions: 0,
+            peer_priority: None,
             total_sessions: 0,
             max_transport_sessions,
             max_established_peers_per_ip,
@@ -191,7 +244,7 @@ impl<M> State<M> {
         self.transport_sessions.get_mut(session_index)
     }
 
-    pub fn has_transport_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
+    pub fn has_transport_by_public_key(&self, public_key: &PubKey) -> bool {
         self.last_established_session_by_public_key
             .get(public_key)
             .and_then(|sessions| sessions.get_latest())
@@ -199,7 +252,7 @@ impl<M> State<M> {
             .unwrap_or(false)
     }
 
-    pub fn has_any_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
+    pub fn has_any_session_by_public_key(&self, public_key: &PubKey) -> bool {
         if self.has_transport_by_public_key(public_key) {
             return true;
         }
@@ -214,14 +267,14 @@ impl<M> State<M> {
             .is_some()
     }
 
-    pub fn has_initiator_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
+    pub fn has_initiator_session_by_public_key(&self, public_key: &PubKey) -> bool {
         self.initiated_session_by_peer.contains_key(public_key)
     }
 
     pub fn has_initiator_session_by_socket_and_public_key(
         &self,
         socket_addr: &SocketAddr,
-        public_key: &monad_secp::PubKey,
+        public_key: &PubKey,
     ) -> bool {
         self.initiated_session_by_peer
             .get(public_key)
@@ -241,7 +294,7 @@ impl<M> State<M> {
     pub fn has_transport_by_socket_and_public_key(
         &self,
         socket_addr: &SocketAddr,
-        public_key: &monad_secp::PubKey,
+        public_key: &PubKey,
     ) -> bool {
         self.last_established_session_by_socket
             .get(socket_addr)
@@ -253,7 +306,7 @@ impl<M> State<M> {
 
     pub fn get_transport_by_public_key(
         &mut self,
-        public_key: &monad_secp::PubKey,
+        public_key: &PubKey,
     ) -> Option<&mut TransportState> {
         let session_id = self
             .last_established_session_by_public_key
@@ -262,7 +315,7 @@ impl<M> State<M> {
         self.transport_sessions.get_mut(&session_id)
     }
 
-    pub fn get_socket_by_public_key(&self, public_key: &monad_secp::PubKey) -> Option<SocketAddr> {
+    pub fn get_socket_by_public_key(&self, public_key: &PubKey) -> Option<SocketAddr> {
         let session_id = self
             .last_established_session_by_public_key
             .get(public_key)
@@ -306,25 +359,26 @@ impl<M> State<M> {
         &mut self,
         session_id: SessionIndex,
         transport: TransportState,
-    ) -> Result<()> {
+    ) -> Result<Option<(Duration, SessionIndex)>> {
         let remote_public_key = &transport.remote_public_key;
         let remote_addr = transport.remote_addr;
         let created = transport.created;
         let is_initiator = transport.is_initiator;
 
-        // Check both limits before changing session indexes or evicting older transports.
-        // TODO(dshulyak): Allow replacement rekeys at the transport limit when evicting
-        // an old session would keep the transport count unchanged.
-        if self.transport_sessions.len() >= self.max_transport_sessions {
-            return Err(Error::TooManyTransportSessions {
-                limit: self.max_transport_sessions,
-            });
-        }
-        if !self.can_establish_peer(&remote_addr.ip(), remote_public_key) {
-            return Err(Error::TooManyEstablishedPeersForIp {
-                ip: remote_addr.ip(),
-                limit: self.max_established_peers_per_ip,
-            });
+        let prioritized = self.is_prioritized(remote_public_key);
+        self.reclassify_transports(*remote_public_key, prioritized);
+        if !prioritized {
+            if self.ordinary_transport_full(self.max_transport_sessions) {
+                return Err(Error::TooManyTransportSessions {
+                    limit: self.max_transport_sessions,
+                });
+            }
+            if !self.can_establish_ordinary_peer(&remote_addr.ip(), remote_public_key) {
+                return Err(Error::TooManyEstablishedPeersForIp {
+                    ip: remote_addr.ip(),
+                    limit: self.max_established_peers_per_ip,
+                });
+            }
         }
 
         if is_initiator {
@@ -339,79 +393,62 @@ impl<M> State<M> {
             self.metrics
                 .gauge(self.metric_names.state_session_established_responder)
                 .inc();
-            self.responding_sessions.remove(&session_id);
+            self.remove_responder(&session_id);
             self.metrics
                 .gauge(self.metric_names.state_responding_sessions)
                 .set(self.responding_sessions.len() as u64);
         }
 
-        let mut evicted_sessions = Vec::new();
-
         let sessions = self
             .last_established_session_by_public_key
             .entry(*remote_public_key)
             .or_default();
+        sessions.prioritized = prioritized;
 
         let evicted = if is_initiator {
             sessions.initiator.push(session_id, created)
         } else {
             sessions.responder.push(session_id, created)
         };
-        if let Some(evicted_id) = evicted {
-            evicted_sessions.push(evicted_id);
-        }
         self.metrics
             .gauge(self.metric_names.state_sessions_by_public_key)
             .set(self.last_established_session_by_public_key.len() as u64);
 
-        let sessions = self
-            .last_established_session_by_socket
+        self.last_established_session_by_socket
             .entry(remote_addr)
-            .or_default();
-
-        let evicted = if is_initiator {
-            sessions.initiator.push(session_id, created)
-        } else {
-            sessions.responder.push(session_id, created)
-        };
-        if let Some(evicted_id) = evicted {
-            if !evicted_sessions.contains(&evicted_id) {
-                evicted_sessions.push(evicted_id);
-            }
-        }
+            .or_default()
+            .sessions_mut(is_initiator)
+            .push((session_id, created));
         self.metrics
             .gauge(self.metric_names.state_sessions_by_socket)
             .set(self.last_established_session_by_socket.len() as u64);
 
-        for evicted_session_id in evicted_sessions {
-            if let Some(session) = self.transport_sessions.get(&evicted_session_id) {
-                let evicted_remote_public_key = session.remote_public_key;
-                let evicted_remote_addr = session.remote_addr;
-                self.terminate_session(
-                    evicted_session_id,
-                    &evicted_remote_public_key,
-                    evicted_remote_addr,
-                );
-            }
+        let evicted_timer = evicted.and_then(|index| self.evict_transport(index));
+        if prioritized {
+            self.prioritized_transport_sessions += 1;
+        } else {
+            self.add_ordinary_transport(remote_addr.ip(), *remote_public_key);
         }
-
-        *self
-            .established_peers_by_ip
-            .entry(remote_addr.ip())
-            .or_default()
-            .entry(*remote_public_key)
-            .or_insert(0) += 1;
         self.transport_sessions.insert(session_id, transport);
         self.metrics
             .gauge(self.metric_names.state_transport_sessions)
             .set(self.transport_sessions.len() as u64);
-        Ok(())
+        Ok(evicted_timer)
+    }
+
+    fn evict_transport(&mut self, index: SessionIndex) -> Option<(Duration, SessionIndex)> {
+        let session = self.transport_sessions.get(&index)?;
+        let key = session.remote_public_key;
+        let addr = session.remote_addr;
+        let deadline = session.get_next_deadline();
+        self.terminate_session(index, &key, addr);
+        deadline.map(|deadline| (deadline, index))
     }
 
     pub(crate) fn terminate_session(
         &mut self,
         session_id: SessionIndex,
-        remote_public_key: &monad_secp::PubKey,
+        remote_public_key: &PubKey,
         remote_addr: SocketAddr,
     ) {
         self.metrics
@@ -444,7 +481,7 @@ impl<M> State<M> {
         self.metrics
             .gauge(self.metric_names.state_initiating_sessions)
             .set(self.initiating_sessions.len() as u64);
-        self.responding_sessions.remove(&session_id);
+        self.remove_responder(&session_id);
         self.metrics
             .gauge(self.metric_names.state_responding_sessions)
             .set(self.responding_sessions.len() as u64);
@@ -454,33 +491,19 @@ impl<M> State<M> {
             .set(self.allocated_indices.len() as u64);
 
         if let Some(transport) = transport {
-            let peers = self
-                .established_peers_by_ip
-                .get_mut(&remote_addr.ip())
-                .expect("transport IP must be tracked");
-            let count = peers
-                .get_mut(remote_public_key)
-                .expect("transport peer must be tracked");
-            *count = (*count)
-                .checked_sub(1)
-                .expect("established peer count underflow");
-            if *count == 0 {
-                peers.remove(remote_public_key);
-            }
-            if peers.is_empty() {
-                self.established_peers_by_ip.remove(&remote_addr.ip());
+            if self.last_established_session_by_public_key[remote_public_key].prioritized {
+                self.prioritized_transport_sessions -= 1;
+            } else {
+                self.remove_ordinary_transport(remote_addr.ip(), remote_public_key);
             }
 
             if let Some(sessions) = self
                 .last_established_session_by_socket
                 .get_mut(&remote_addr)
             {
-                if transport.is_initiator {
-                    sessions.initiator.remove(session_id);
-                } else {
-                    sessions.responder.remove(session_id);
-                }
-
+                sessions
+                    .sessions_mut(transport.is_initiator)
+                    .retain(|&(index, _)| index != session_id);
                 if sessions.is_empty() {
                     self.last_established_session_by_socket.remove(&remote_addr);
                     self.metrics
@@ -539,7 +562,7 @@ impl<M> State<M> {
 
     pub fn get_initiator_by_public_key_mut(
         &mut self,
-        public_key: &monad_secp::PubKey,
+        public_key: &PubKey,
     ) -> Option<&mut InitiatorState<M>> {
         let session_id = self.initiated_session_by_peer.get(public_key)?;
         self.initiating_sessions.get_mut(session_id)
@@ -593,7 +616,7 @@ impl<M> State<M> {
         &mut self,
         session_index: SessionIndex,
         session: InitiatorState<M>,
-        remote_key: monad_secp::PubKey,
+        remote_key: PubKey,
     ) {
         let remote_addr = session.remote_addr;
         self.initiating_sessions.insert(session_index, session);
@@ -622,7 +645,7 @@ impl<M> State<M> {
         &mut self,
         session_index: SessionIndex,
         session: ResponderState,
-        remote_key: monad_secp::PubKey,
+        remote_key: PubKey,
     ) {
         let remote_addr = session.remote_addr;
         self.responding_sessions.insert(session_index, session);
@@ -644,17 +667,17 @@ impl<M> State<M> {
             .set(self.total_sessions as u64);
     }
 
-    pub fn lookup_cookie(&mut self, remote_key: &monad_secp::PubKey) -> Option<[u8; 16]> {
+    pub fn lookup_cookie(&mut self, remote_key: &PubKey) -> Option<[u8; 16]> {
         self.cookies_by_public_key.get(remote_key).copied()
     }
 
-    pub fn store_cookie(&mut self, remote_key: monad_secp::PubKey, cookie: [u8; 16]) {
+    pub fn store_cookie(&mut self, remote_key: PubKey, cookie: [u8; 16]) {
         self.cookies_by_public_key.put(remote_key, cookie);
     }
 
     // TODO(dshulyak): Avoid scanning pending responders on every initiation by caching
     // the maximum timestamp per peer key or bounding pending responders per key.
-    pub fn get_max_timestamp(&self, remote_key: &monad_secp::PubKey) -> Option<Tai64N> {
+    pub fn get_max_timestamp(&self, remote_key: &PubKey) -> Option<Tai64N> {
         let accepted_max = self
             .accepted_sessions_by_peer
             .range((*remote_key, SessionIndex::new(0))..=(*remote_key, SessionIndex::new(u32::MAX)))
@@ -678,7 +701,7 @@ impl<M> State<M> {
         }
     }
 
-    pub fn terminate_by_public_key(&mut self, public_key: &monad_secp::PubKey) -> Vec<SocketAddr> {
+    pub fn terminate_by_public_key(&mut self, public_key: &PubKey) -> Vec<SocketAddr> {
         let mut session_ids = HashSet::new();
 
         if let Some(&session_id) = self.initiated_session_by_peer.get(public_key) {
@@ -735,30 +758,116 @@ impl<M> State<M> {
         self.total_sessions
     }
 
-    pub(crate) fn pending_accepted_sessions_count(&self) -> usize {
-        self.responding_sessions.len()
-    }
-
     pub(crate) fn pending_initiated_sessions_count(&self) -> usize {
         self.initiating_sessions.len()
     }
 
-    pub(crate) fn transport_sessions_count(&self) -> usize {
-        self.transport_sessions.len()
+    pub(crate) fn set_peer_priority(&mut self, reader: Arc<dyn PeerPriorityReader<PubKey>>) {
+        self.peer_priority = Some(reader);
+        self.refresh_peer_priorities(None);
     }
 
-    fn can_establish_peer(&self, ip: &IpAddr, public_key: &monad_secp::PubKey) -> bool {
-        // Existing peers may rekey at capacity because:
-        // 1. Each public key has two roles: initiator and responder.
-        // 2. Each role retains only current and previous sessions.
-        // 3. On a third session, RoleSessions::push returns the oldest for
-        //    insert_transport to terminate, bounding each key to four sessions.
-        match self.established_peers_by_ip.get(ip) {
+    pub(crate) fn refresh_peer_priorities(&mut self, changed_keys: Option<&[PubKey]>) {
+        if let Some(keys) = changed_keys {
+            for key in keys {
+                if self
+                    .last_established_session_by_public_key
+                    .contains_key(key)
+                {
+                    self.reclassify_transports(*key, self.is_prioritized(key));
+                }
+            }
+        } else {
+            let changed: Vec<_> = self
+                .last_established_session_by_public_key
+                .iter()
+                .filter_map(|(&key, sessions)| {
+                    let prioritized = self.is_prioritized(&key);
+                    (sessions.prioritized != prioritized).then_some((key, prioritized))
+                })
+                .collect();
+            for (key, prioritized) in changed {
+                self.reclassify_transports(key, prioritized);
+            }
+        }
+    }
+
+    fn reclassify_transports(&mut self, key: PubKey, prioritized: bool) {
+        let Some(sessions) = self.last_established_session_by_public_key.get_mut(&key) else {
+            return;
+        };
+        if sessions.prioritized == prioritized {
+            return;
+        }
+        sessions.prioritized = prioritized;
+        for index in sessions.indices().into_iter().flatten() {
+            let ip = self.transport_sessions[&index].remote_addr.ip();
+            if prioritized {
+                self.remove_ordinary_transport(ip, &key);
+                self.prioritized_transport_sessions += 1;
+            } else {
+                self.prioritized_transport_sessions -= 1;
+                self.add_ordinary_transport(ip, key);
+            }
+        }
+    }
+
+    pub(crate) fn is_prioritized(&self, key: &PubKey) -> bool {
+        self.peer_priority
+            .as_ref()
+            .is_some_and(|reader| reader.is_prioritized(key))
+    }
+
+    pub(crate) fn has_prioritized_keys(&self) -> bool {
+        self.peer_priority
+            .as_ref()
+            .is_some_and(|reader| reader.prioritized_count() > 0)
+    }
+
+    pub(crate) fn ordinary_transport_full(&self, limit: usize) -> bool {
+        self.ordinary_transport_sessions >= limit
+    }
+
+    pub(crate) fn pending_accepted_full(&self, limit: usize) -> bool {
+        self.responding_sessions.len() >= limit
+    }
+
+    fn can_establish_ordinary_peer(&self, ip: &IpAddr, public_key: &PubKey) -> bool {
+        // A key with an established session can reuse its allowance at the same IP.
+        match self.ordinary_peers_by_ip.get(ip) {
             Some(peers) => {
                 peers.contains_key(public_key) || peers.len() < self.max_established_peers_per_ip
             }
             None => self.max_established_peers_per_ip > 0,
         }
+    }
+
+    fn add_ordinary_transport(&mut self, ip: IpAddr, public_key: PubKey) {
+        *self
+            .ordinary_peers_by_ip
+            .entry(ip)
+            .or_default()
+            .entry(public_key)
+            .or_insert(0) += 1;
+        self.ordinary_transport_sessions += 1;
+    }
+
+    fn remove_ordinary_transport(&mut self, ip: IpAddr, public_key: &PubKey) {
+        let peers = self
+            .ordinary_peers_by_ip
+            .get_mut(&ip)
+            .expect("ordinary transport IP must be tracked");
+        let count = peers
+            .get_mut(public_key)
+            .expect("ordinary transport peer must be tracked");
+        *count -= 1;
+        if *count == 0 {
+            peers.remove(public_key);
+        }
+        if peers.is_empty() {
+            self.ordinary_peers_by_ip.remove(&ip);
+        }
+        self.ordinary_transport_sessions -= 1;
     }
 
     #[cfg(test)]
@@ -873,7 +982,7 @@ mod tests {
 
     fn create_test_transport(
         session_index: SessionIndex,
-        remote_public_key: &monad_secp::PubKey,
+        remote_public_key: &PubKey,
         remote_addr: SocketAddr,
         is_initiator: bool,
     ) -> TransportState {
@@ -893,7 +1002,7 @@ mod tests {
         TransportState::new(session_index, send_key, recv_key, common)
     }
 
-    fn create_test_initiator(remote_public_key: &monad_secp::PubKey) -> InitiatorState {
+    fn create_test_initiator(remote_public_key: &PubKey) -> InitiatorState {
         create_test_initiator_with_addr(
             remote_public_key,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 51820),
@@ -901,7 +1010,7 @@ mod tests {
     }
 
     fn create_test_initiator_with_addr(
-        remote_public_key: &monad_secp::PubKey,
+        remote_public_key: &PubKey,
         remote_addr: SocketAddr,
     ) -> InitiatorState {
         let mut rng = rng();
@@ -924,7 +1033,7 @@ mod tests {
     }
 
     fn create_test_responder(
-        remote_public_key: &monad_secp::PubKey,
+        remote_public_key: &PubKey,
         _cookie: Option<[u8; 16]>,
     ) -> ResponderState {
         let mut rng = rng();
@@ -1353,6 +1462,137 @@ mod tests {
         assert!(state.get_transport(&first_session_id).is_none());
         assert!(state.get_transport(&second_session_id).is_some());
         assert!(state.get_transport(&third_session_id).is_some());
+    }
+
+    #[test]
+    fn prioritized_peers_rotate_transports_with_zero_ordinary_capacity() {
+        let mut state = State::<()>::with_limits(
+            DEFAULT_METRICS,
+            Config::default().cookie_cache_capacity,
+            0,
+            0,
+        );
+        let public_key = monad_secp::KeyPair::generate(&mut rng()).pubkey();
+        let other_priority = monad_secp::KeyPair::generate(&mut rng()).pubkey();
+        let mut remote_addr: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        state.set_peer_priority(Arc::new(HashSet::from([public_key, other_priority])));
+
+        for (port, is_initiator) in [
+            (1, false),
+            (2, true),
+            (3, false),
+            (4, true),
+            (5, true),
+            (6, false),
+        ] {
+            let id = SessionIndex::new(u32::from(port));
+            remote_addr.set_port(51820 + port);
+            let session = create_test_transport(id, &public_key, remote_addr, is_initiator);
+            state.insert_transport(id, session).unwrap();
+        }
+        assert_eq!(state.transport_sessions.len(), 4);
+        for id in [1, 2] {
+            assert!(state.get_transport(&SessionIndex::new(id)).is_none());
+        }
+        for id in [3, 4, 5, 6] {
+            assert!(state.get_transport(&SessionIndex::new(id)).is_some());
+        }
+
+        let id = SessionIndex::new(7);
+        let other_addr = "192.0.2.2:51820".parse().unwrap();
+        let session = create_test_transport(id, &other_priority, other_addr, false);
+        state.insert_transport(id, session).unwrap();
+        assert_eq!(state.ordinary_transport_sessions, 0);
+        assert_eq!(state.prioritized_transport_sessions, 5);
+        assert_eq!(state.transport_sessions.len(), 5);
+    }
+
+    #[test]
+    fn priority_changes_reclassify_established_transports() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct TestPriority(Mutex<HashSet<PubKey>>);
+
+        impl PeerPriorityReader<PubKey> for TestPriority {
+            fn is_prioritized(&self, key: &PubKey) -> bool {
+                self.0.lock().unwrap().contains(key)
+            }
+
+            fn prioritized_count(&self) -> usize {
+                self.0.lock().unwrap().len()
+            }
+        }
+
+        let mut state = State::<()>::with_limits(
+            DEFAULT_METRICS,
+            Config::default().cookie_cache_capacity,
+            4,
+            1,
+        );
+        let public_key = monad_secp::KeyPair::generate(&mut rng()).pubkey();
+        let remote_addr: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let priority = Arc::new(TestPriority::default());
+        state.set_peer_priority(priority.clone());
+
+        for (index, is_initiator) in [(1, true), (2, false), (3, true), (4, false)] {
+            let id = SessionIndex::new(index);
+            let session = create_test_transport(id, &public_key, remote_addr, is_initiator);
+            state.insert_transport(id, session).unwrap();
+        }
+        priority.0.lock().unwrap().insert(public_key);
+        state.refresh_peer_priorities(Some(&[public_key]));
+        assert_eq!(state.ordinary_transport_sessions, 0);
+        assert_eq!(state.prioritized_transport_sessions, 4);
+        assert!(state.ordinary_peers_by_ip.is_empty());
+
+        let ordinary_key = monad_secp::KeyPair::generate(&mut rng()).pubkey();
+        let id = SessionIndex::new(5);
+        let session = create_test_transport(id, &ordinary_key, remote_addr, true);
+        state.insert_transport(id, session).unwrap();
+        priority.0.lock().unwrap().clear();
+        state.refresh_peer_priorities(None);
+
+        assert_eq!(state.prioritized_transport_sessions, 0);
+        assert_eq!(state.ordinary_transport_sessions, 5);
+        assert_eq!(state.transport_sessions.len(), 5);
+        assert!(state.ordinary_transport_full(4));
+        assert_eq!(
+            state.ordinary_peers_by_ip[&remote_addr.ip()][&public_key],
+            4
+        );
+        assert_eq!(
+            state.ordinary_peers_by_ip[&remote_addr.ip()][&ordinary_key],
+            1
+        );
+
+        state.terminate_by_public_key(&public_key);
+        assert_eq!(state.ordinary_transport_sessions, 1);
+        assert_eq!(state.ordinary_peers_by_ip[&remote_addr.ip()].len(), 1);
+    }
+
+    #[test]
+    fn socket_lookup_falls_back_to_other_established_peers() {
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
+        let remote_addr = "192.0.2.1:51820".parse().unwrap();
+        let keys = [0; 3].map(|_| monad_secp::KeyPair::generate(&mut rng()).pubkey());
+        for (key, index) in keys.iter().zip(1..=3) {
+            let id = SessionIndex::new(index);
+            let transport = create_test_transport(id, key, remote_addr, true);
+            state.insert_transport(id, transport).unwrap();
+        }
+        assert_eq!(state.transport_sessions.len(), 3);
+        for key in keys.iter().rev() {
+            assert_eq!(
+                state
+                    .get_transport_by_socket(&remote_addr)
+                    .unwrap()
+                    .remote_public_key,
+                *key
+            );
+            state.terminate_by_public_key(key);
+        }
+        assert!(state.get_transport_by_socket(&remote_addr).is_none());
     }
 
     #[test]

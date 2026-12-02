@@ -6602,6 +6602,7 @@ dependencies = [
  "lru",
  "monad-executor",
  "monad-secp",
+ "monad-types",
  "monoio",
  "proptest",
  "rstest",

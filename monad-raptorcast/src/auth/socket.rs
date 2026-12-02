@@ -14,9 +14,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    collections::HashSet,
     future::Future,
     net::SocketAddr,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Instant,
 };
@@ -27,7 +29,7 @@ use monad_dataplane::{UdpSocketHandle, UnicastMsg};
 use monad_executor::{ExecutorMetrics, ExecutorMetricsChain, MetricDef};
 use monad_leanudp::DedicatedIdentitySource;
 use monad_peer_score::IdentityScore;
-use monad_types::{NodeId, UdpPriority};
+use monad_types::{peer_priority::PeerPriorityReader, NodeId, UdpPriority};
 use thiserror::Error;
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
@@ -158,6 +160,18 @@ where
 
     pub fn segment_size(&self, mtu: u16) -> u16 {
         monad_dataplane::udp::segment_size_for_mtu(mtu) - AP::HEADER_SIZE
+    }
+
+    pub(crate) fn set_validator_priority(&mut self, keys: HashSet<AP::PublicKey>) {
+        self.auth_protocol.set_validator_priority(keys);
+    }
+
+    pub(crate) fn set_peer_table(&mut self, table: Arc<dyn PeerPriorityReader<AP::PublicKey>>) {
+        self.auth_protocol.set_peer_table(table);
+    }
+
+    pub(crate) fn peer_priority_changed(&mut self, changed_keys: Option<&[AP::PublicKey]>) {
+        self.auth_protocol.peer_priority_changed(changed_keys);
     }
 
     pub async fn recv(&mut self) -> Result<AuthRecvMsg<AP::PublicKey>, AP::Error> {
@@ -430,6 +444,18 @@ where
 
     pub fn flush(&mut self) {
         self.socket.flush();
+    }
+
+    pub(crate) fn set_validator_priority(&mut self, keys: HashSet<AP::PublicKey>) {
+        self.socket.set_validator_priority(keys);
+    }
+
+    pub(crate) fn set_peer_table(&mut self, table: Arc<dyn PeerPriorityReader<AP::PublicKey>>) {
+        self.socket.set_peer_table(table);
+    }
+
+    pub(crate) fn peer_priority_changed(&mut self, changed_keys: Option<&[AP::PublicKey]>) {
+        self.socket.peer_priority_changed(changed_keys);
     }
 
     pub fn has_any_session_by_public_key(&self, public_key: &AP::PublicKey) -> bool {
@@ -886,7 +912,6 @@ mod tests {
 
         let local_keypair = keypair(1);
         let config = Config {
-            handshake_rate_reset_interval: Duration::from_millis(10),
             initiation_timeout: Duration::from_millis(4),
             session_timeout_jitter: Duration::ZERO,
             ..Default::default()
@@ -903,10 +928,8 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(11)).await;
 
-        assert_eq!(poll!(pin!(handle.timer())), Poll::Ready(()));
         assert_eq!(poll!(pin!(handle.timer())), Poll::Pending);
 
-        // this ensures that timer is updated with a shorter deadline
         let remote_keypair = keypair(2);
         let remote_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 19004));
         handle
