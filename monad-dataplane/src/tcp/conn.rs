@@ -49,6 +49,7 @@ struct LimitsInner {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LimitError {
     Banned,
+    TrustRevoked,
     Total { count: usize, limit: usize },
     PerIp { count: usize, limit: usize },
 }
@@ -79,34 +80,32 @@ impl Limits {
     }
 
     pub(crate) fn is_banned(&self, ip: IpAddr) -> bool {
-        self.addrlist.status(&ip) == Status::Banned
+        self.addrlist.banned_at(&ip).is_some()
     }
 
     pub(crate) fn try_acquire(&self, ip: IpAddr) -> Result<Permit, LimitError> {
         let quota = match self.addrlist.status(&ip) {
             Status::Banned => return Err(LimitError::Banned),
             Status::Trusted => Quota::Exempt,
-            Status::Unknown => {
-                let mut inner = self.inner.borrow_mut();
-                if inner.total >= inner.total_limit {
-                    return Err(LimitError::Total {
-                        count: inner.total,
-                        limit: inner.total_limit,
-                    });
-                }
-                let per_ip_limit = inner.per_ip_limit;
-                let count = inner.per_ip.entry(ip).or_insert(0);
-                if *count >= per_ip_limit {
-                    return Err(LimitError::PerIp {
-                        count: *count,
-                        limit: per_ip_limit,
-                    });
-                }
-                *count += 1;
-                inner.total += 1;
-                Quota::Counted
-            }
+            Status::Unknown => Quota::Counted,
         };
+        let mut inner = self.inner.borrow_mut();
+        let counted = matches!(quota, Quota::Counted);
+        if counted && inner.total >= inner.total_limit {
+            return Err(LimitError::Total {
+                count: inner.total,
+                limit: inner.total_limit,
+            });
+        }
+        let count = inner.per_ip.get(&ip).copied().unwrap_or_default();
+        if count >= inner.per_ip_limit {
+            return Err(LimitError::PerIp {
+                count,
+                limit: inner.per_ip_limit,
+            });
+        }
+        inner.per_ip.insert(ip, count + 1);
+        inner.total += usize::from(counted);
         Ok(Permit {
             limits: self.clone(),
             ip,
@@ -121,18 +120,23 @@ impl Limits {
 }
 
 impl Permit {
-    pub(crate) fn is_banned(&self) -> bool {
-        self.limits.is_banned(self.ip)
+    pub(crate) fn is_exempt(&self) -> bool {
+        matches!(self.quota, Quota::Exempt)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), LimitError> {
+        match self.limits.addrlist.status(&self.ip) {
+            Status::Banned => Err(LimitError::Banned),
+            Status::Unknown if self.is_exempt() => Err(LimitError::TrustRevoked),
+            _ => Ok(()),
+        }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if matches!(self.quota, Quota::Exempt) {
-            return;
-        }
         let mut inner = self.limits.inner.borrow_mut();
-        inner.total -= 1;
+        inner.total -= usize::from(!self.is_exempt());
         if let Some(count) = inner.per_ip.get_mut(&self.ip) {
             if *count > 1 {
                 *count -= 1;
@@ -150,7 +154,7 @@ mod limit_tests {
     use super::*;
 
     #[test]
-    fn per_ip_capacity_is_released_and_trusted_peers_are_exempt() {
+    fn trusted_peers_only_use_per_ip_capacity() {
         let first: IpAddr = "127.0.0.1".parse().unwrap();
         let second: IpAddr = "127.0.0.2".parse().unwrap();
         let trusted: IpAddr = "127.0.0.3".parse().unwrap();
@@ -159,7 +163,6 @@ mod limit_tests {
         let limits = Limits::new(addrlist, 2, 1);
 
         let first_permit = limits.try_acquire(first).unwrap();
-        let _trusted_permit = limits.try_acquire(trusted).unwrap();
         assert_eq!(limits.count(), 1);
         assert!(matches!(
             limits.try_acquire(first),
@@ -171,6 +174,15 @@ mod limit_tests {
             limits.try_acquire(other),
             Err(LimitError::Total { count: 2, limit: 2 })
         ));
+
+        let trusted_permit = limits.try_acquire(trusted).unwrap();
+        assert_eq!(limits.count(), 2);
+        assert!(matches!(
+            limits.try_acquire(trusted),
+            Err(LimitError::PerIp { count: 1, limit: 1 })
+        ));
+        drop(trusted_permit);
+        assert!(limits.try_acquire(trusted).is_ok());
 
         drop(first_permit);
         assert!(limits.try_acquire(first).is_ok());

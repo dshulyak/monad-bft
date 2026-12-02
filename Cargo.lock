@@ -5227,6 +5227,7 @@ dependencies = [
  "governor",
  "libc",
  "monad-executor",
+ "monad-peer-discovery",
  "monad-types",
  "monoio",
  "ntest",

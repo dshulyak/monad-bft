@@ -15,6 +15,7 @@
 
 use std::{
     fmt::Debug,
+    hash::Hash,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
@@ -29,6 +30,7 @@ use std::{
 use addrlist::Addrlist;
 use bytes::Bytes;
 use futures::channel::oneshot;
+use monad_peer_discovery::peers_table::{PeerTableReader, PeersTableReader};
 use monad_types::UdpPriority;
 use monoio::{spawn, time::Instant, IoUringDriver, RuntimeBuilder};
 use tcp::{TcpConfig, TcpControl, TcpRateLimit};
@@ -187,6 +189,7 @@ impl DataplaneBuilder {
         self
     }
 
+    /// The total limit counts ordinary connections. The per-IP limit applies to all IPs.
     pub fn with_tcp_connections_limit(mut self, total: usize, per_ip: usize) -> Self {
         self.tcp_config.connections_limit = total;
         self.tcp_config.per_ip_connections_limit = if per_ip == 0 { total } else { per_ip };
@@ -242,6 +245,14 @@ impl DataplaneBuilder {
     }
 
     pub fn build(self) -> Dataplane {
+        self.build_with_peer_table::<()>(None)
+    }
+
+    /// Applies the peers table's IP priority at admission and rechecks affected TCP connections.
+    pub fn build_with_peer_table<K>(self, peer_table: Option<PeersTableReader<K>>) -> Dataplane
+    where
+        K: Copy + Eq + Hash + Send + Sync + 'static,
+    {
         let DataplaneBuilder {
             udp_up_bandwidth_mbps: up_bandwidth_mbps,
             udp_pacing_config,
@@ -284,7 +295,13 @@ impl DataplaneBuilder {
         let ready_clone = ready.clone();
 
         let (banned_ips_tx, banned_ips_rx) = mpsc::unbounded_channel();
-        let addrlist = Arc::new(Addrlist::new_with_trusted(trusted.into_iter()));
+        let peer_updates = peer_table.as_ref().map(PeersTableReader::subscribe_updates);
+        let peer_table_reader =
+            peer_table.map(|reader| Arc::new(reader) as Arc<dyn PeerTableReader>);
+        let addrlist = Arc::new(
+            Addrlist::new_with_trusted(trusted.into_iter())
+                .with_peer_table_reader(peer_table_reader),
+        );
         let tcp_control_map = TcpControl::new();
 
         let (tcp_bound_addrs_tx, tcp_bound_addrs_rx): (
@@ -313,6 +330,14 @@ impl DataplaneBuilder {
                                 banned_ips_rx,
                                 ban_duration,
                             ));
+
+                            if let Some(updates) = peer_updates {
+                                spawn(
+                                    tcp_control_map
+                                        .clone()
+                                        .watch_peer_changes(addrlist.clone(), updates),
+                                );
+                            }
 
                             tcp::spawn_tasks(
                                 tcp_config,
@@ -735,15 +760,21 @@ impl DataplaneControl {
         }
     }
 
-    /// add_trusted marks ip address as trusted.
-    /// connections limits are not applied to trusted ips.
+    /// Marks an IP as trusted and applies only the per-IP connection limit.
     pub fn add_trusted(&self, addr: IpAddr) {
         self.inner.addrlist.add_trusted(&addr);
+    }
+
+    pub fn uses_peer_table_reader(&self) -> bool {
+        self.inner.addrlist.uses_peer_table_reader()
     }
 
     /// remove_trusted removes ip address from trusted list.
     pub fn remove_trusted(&self, addr: IpAddr) {
         self.inner.addrlist.remove_trusted(&addr);
+        self.inner
+            .tcp_control_map
+            .disconnect_revoked(&self.inner.addrlist);
     }
 
     /// update_trusted updates the trusted addresses.
@@ -753,6 +784,9 @@ impl DataplaneControl {
         self.inner
             .addrlist
             .update_trusted(added.into_iter(), removed.into_iter());
+        self.inner
+            .tcp_control_map
+            .disconnect_revoked(&self.inner.addrlist);
     }
 
     /// ban ip address. ban duration is specified in dataplane config.

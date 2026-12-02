@@ -254,16 +254,24 @@ async fn task_connect(
     permit: Permit,
 ) {
     let conn_id = registration.conn_id;
-    let connection = TcpConnectionGuard::new(context.tcp_control_map.clone(), addr, conn_id);
+    let connection = TcpConnectionGuard::new(
+        context.tcp_control_map.clone(),
+        addr,
+        conn_id,
+        permit.is_exempt(),
+    );
     let metrics = &context.metrics;
-    if permit.is_banned() {
+    if let Err(err) = permit.check() {
         debug!(
             conn_id,
             ?addr,
-            "banned address, dropping outgoing tcp connection"
+            ?err,
+            "TCP permit is no longer valid, dropping outgoing connection"
         );
         let dropped = drop_queued_messages(&mut msg_receiver, metrics);
-        metrics.tcp_egress_messages_dropped_banned.add(dropped);
+        if err == LimitError::Banned {
+            metrics.tcp_egress_messages_dropped_banned.add(dropped);
+        }
         return;
     }
     let result = select! {
@@ -688,6 +696,7 @@ mod tests {
                 context.tcp_control_map.clone(),
                 addr,
                 _registration.conn_id,
+                false,
             );
             let mut receiver = receiver;
             assert!(

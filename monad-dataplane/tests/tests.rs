@@ -940,12 +940,13 @@ async fn test_tcp_rps_limits() {
 }
 
 #[rstest]
-#[case::total_limit_applied(1, 100)]
-#[case::per_ip_limit(10000, 1)]
+#[case::total_limit_exempt(1, 100, true)]
+#[case::per_ip_limit_applies(10000, 1, false)]
 #[monoio::test(timer_enabled = true)]
-async fn test_tcp_limits_ignored_for_trusted(
+async fn test_trusted_tcp_ips_use_only_per_ip_capacity(
     #[case] tcp_connection_limit: usize,
     #[case] tcp_per_ip_connection_limit: usize,
+    #[case] second_admitted: bool,
 ) {
     once_setup();
 
@@ -994,8 +995,12 @@ async fn test_tcp_limits_ignored_for_trusted(
         },
     );
 
-    let recv_msg = rx_tcp_socket.recv().await;
-    assert_eq!(recv_msg.payload, payload2);
+    let received = monoio::time::timeout(Duration::from_millis(100), rx_tcp_socket.recv()).await;
+    if second_admitted {
+        assert_eq!(received.unwrap().payload, payload2);
+    } else {
+        assert!(received.is_err());
+    }
 }
 
 #[monoio::test(timer_enabled = true)]
