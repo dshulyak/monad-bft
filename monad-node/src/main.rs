@@ -34,7 +34,7 @@ use monad_control_panel::ipc::ControlPanelIpcReceiver;
 use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable, PubKey,
 };
-use monad_dataplane::{DataplaneBuilder, TcpSocketId, UdpSocketId};
+use monad_dataplane::{AfXdpMode, AfXdpTxConfig, DataplaneBuilder, TcpSocketId, UdpSocketId};
 use monad_eth_block_policy::EthBlockPolicy;
 use monad_eth_block_validator::EthBlockValidator;
 use monad_eth_txpool_executor::{EthTxPoolExecutor, EthTxPoolIpcConfig};
@@ -45,7 +45,7 @@ use monad_executor_glue::{LogFriendlyMonadEvent, Message, MonadEvent};
 use monad_ledger::MonadBlockFileLedger;
 use monad_node_config::{
     ExecutionProtocolType, FullNodeIdentityConfig, NodeBootstrapConfig, NodeBootstrapPeerConfig,
-    NodeConfig, PeerDiscoveryConfig, SignatureCollectionType, SignatureType,
+    NodeConfig, PeerDiscoveryConfig, SignatureCollectionType, SignatureType, UdpAfXdpMode,
 };
 use monad_peer_discovery::{
     discovery::{PeerDiscovery, PeerDiscoveryBuilder},
@@ -741,6 +741,17 @@ where
         .with_udp_peer_bandwidth_mbps(network_config.peer_max_mbps.into())
         .with_udp_tx_workers(network_config.udp_tx_workers)
         .with_udp_multishot(network_config.enable_udp_multishot);
+    if let Some(config) = &network_config.udp_af_xdp {
+        dp_builder = dp_builder.with_udp_af_xdp(AfXdpTxConfig {
+            interface: config.interface.clone(),
+            queue_id: config.queue_id,
+            mode: match config.mode {
+                UdpAfXdpMode::Auto => AfXdpMode::Auto,
+                UdpAfXdpMode::Copy => AfXdpMode::Copy,
+                UdpAfXdpMode::ZeroCopy => AfXdpMode::ZeroCopy,
+            },
+        });
+    }
     if let Some(buffer_size) = network_config.buffer_size {
         dp_builder = dp_builder.with_udp_buffer_size(buffer_size);
     }

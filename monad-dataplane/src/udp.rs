@@ -44,6 +44,9 @@ use crate::{
     pacing::{PacingItem, PacingQueue, Scheduled},
 };
 
+mod af_xdp;
+pub use af_xdp::{AfXdpMode, AfXdpTxConfig};
+
 const DEFAULT_RINGBUF_COUNT: u32 = 2048;
 const DEFAULT_RINGBUF_SIZE: u32 = ETHERNET_SEGMENT_SIZE as u32;
 
@@ -93,6 +96,7 @@ pub(crate) struct UdpTaskConfig {
     pub buffer_size: Option<usize>,
     pub use_multishot: bool,
     pub workers: usize,
+    pub af_xdp: Option<AfXdpTxConfig>,
 }
 
 fn configure_socket(socket: &UdpSocket, buffer_size: Option<usize>) {
@@ -161,7 +165,9 @@ pub(crate) fn spawn_tasks(
         buffer_size,
         use_multishot,
         workers: worker_count,
+        af_xdp,
     } = config;
+    let worker_count = if af_xdp.is_some() { 1 } else { worker_count };
     assert!(worker_count != 0, "at least one UDP TX worker is required");
     let mut worker_sockets: Vec<Vec<_>> = (0..worker_count).map(|_| Vec::new()).collect();
     let mut bound_addrs = Vec::with_capacity(socket_configs.len());
@@ -202,10 +208,14 @@ pub(crate) fn spawn_tasks(
     let (dispatch_tx, dispatch_rx) =
         async_channel::bounded(UDP_TX_QUEUE_SIZE_PER_WORKER * worker_count);
     let (startup_tx, startup_rx) = std_mpsc::channel();
+    let mut af_xdp = af_xdp.map(|config| {
+        af_xdp::prepare(config, metrics.clone()).expect("failed to configure AF_XDP UDP TX")
+    });
     for (worker, sockets) in worker_sockets.into_iter().enumerate() {
         let metrics = metrics.clone();
         let startup_tx = startup_tx.clone();
         let dispatch_rx = dispatch_rx.clone();
+        let af_xdp = af_xdp.take();
         thread::Builder::new()
             .name(format!("monad-udp-tx-{worker}"))
             .spawn(move || {
@@ -213,7 +223,14 @@ pub(crate) fn spawn_tasks(
                     .enable_timer()
                     .build()
                     .expect("failed building UDP TX runtime")
-                    .block_on(tx_worker(sockets, dispatch_rx, metrics, startup_tx));
+                    .block_on(async move {
+                        match af_xdp {
+                            Some(config) => {
+                                af_xdp::run(config, sockets, dispatch_rx, metrics, startup_tx).await
+                            }
+                            None => tx_worker(sockets, dispatch_rx, metrics, startup_tx).await,
+                        }
+                    });
             })
             .expect("failed to spawn UDP TX thread");
     }
@@ -515,18 +532,26 @@ async fn tx_worker(
     drop(startup_tx);
 
     while let Ok(dispatch) = dispatch_rx.recv().await {
-        let sends = dispatch.into_iter().map(|message| {
-            let socket = tx_sockets.get(&message.socket_id).expect("valid socket_id");
-            socket.send_to(message.payload, message.dst)
-        });
-        for (ret, chunk) in join_all(sends).await {
-            match ret {
-                Ok(payload_bytes_sent) => {
-                    metrics.udp_messages_sent.inc();
-                    metrics.udp_bytes_sent.add(payload_bytes_sent as u64);
-                }
-                Err(err) => record_send_error(&metrics, err, chunk.len()),
+        send_udp_batch(dispatch, &tx_sockets, &metrics).await;
+    }
+}
+
+async fn send_udp_batch(
+    dispatch: impl IntoIterator<Item = UdpSend>,
+    sockets: &HashMap<UdpSocketId, UdpSocket>,
+    metrics: &DataplaneMetrics,
+) {
+    let sends = dispatch.into_iter().map(|message| {
+        let socket = sockets.get(&message.socket_id).expect("valid socket_id");
+        socket.send_to(message.payload, message.dst)
+    });
+    for (ret, chunk) in join_all(sends).await {
+        match ret {
+            Ok(payload_bytes_sent) => {
+                metrics.udp_messages_sent.inc();
+                metrics.udp_bytes_sent.add(payload_bytes_sent as u64);
             }
+            Err(err) => record_send_error(metrics, err, chunk.len()),
         }
     }
 }

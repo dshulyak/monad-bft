@@ -18,6 +18,9 @@ futures = { workspace = true }
 governor = { workspace = true }
 libc = { workspace = true }
 monoio = { workspace = true }
+netlink-packet-core = "0.8"
+netlink-packet-route = "0.28"
+rtrb = "0.3"
 socket2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

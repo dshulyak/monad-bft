@@ -71,6 +71,28 @@ pub struct NodeNetworkConfig {
     /// batches and priority classes. The kernel may also buffer packets.
     #[serde(default = "default_udp_tx_workers")]
     pub udp_tx_workers: usize,
+
+    /// Selects one AF_XDP worker for UDP TX on an Ethernet interface.
+    pub udp_af_xdp: Option<UdpAfXdpConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpAfXdpConfig {
+    pub interface: String,
+    #[serde(default)]
+    pub queue_id: u32,
+    #[serde(default)]
+    pub mode: UdpAfXdpMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UdpAfXdpMode {
+    #[default]
+    Auto,
+    Copy,
+    ZeroCopy,
 }
 
 fn default_mtu() -> u16 {

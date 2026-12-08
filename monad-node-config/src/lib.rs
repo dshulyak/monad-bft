@@ -26,7 +26,7 @@ use serde::Deserialize;
 pub use self::{
     bootstrap::{NodeBootstrapConfig, NodeBootstrapPeerConfig},
     fullnode::{FullNodeConfig, FullNodeIdentityConfig},
-    network::NodeNetworkConfig,
+    network::{NodeNetworkConfig, UdpAfXdpConfig, UdpAfXdpMode},
     peers::PeerDiscoveryConfig,
     sync_peers::{BlockSyncPeersConfig, StateSyncPeersConfig, SyncPeerIdentityConfig},
 };

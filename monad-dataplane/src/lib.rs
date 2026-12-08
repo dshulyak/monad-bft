@@ -44,6 +44,7 @@ pub mod tcp;
 pub mod udp;
 
 pub use metrics::DataplaneMetrics;
+pub use udp::{AfXdpMode, AfXdpTxConfig};
 
 pub(crate) const IPV4_HDR_SIZE: u16 = 20;
 pub(crate) const UDP_HDR_SIZE: u16 = 8;
@@ -141,6 +142,7 @@ pub struct DataplaneBuilder {
     tcp_sockets: Vec<(TcpSocketId, SocketAddr)>,
     udp_multishot: bool,
     udp_tx_workers: usize,
+    udp_af_xdp: Option<AfXdpTxConfig>,
 }
 
 impl DataplaneBuilder {
@@ -167,6 +169,7 @@ impl DataplaneBuilder {
             tcp_sockets: Vec::new(),
             udp_multishot: true,
             udp_tx_workers: DEFAULT_UDP_TX_WORKERS,
+            udp_af_xdp: None,
         }
     }
 
@@ -241,6 +244,12 @@ impl DataplaneBuilder {
         self
     }
 
+    /// Selects one AF_XDP TX worker with the existing UDP socket as fallback.
+    pub fn with_udp_af_xdp(mut self, config: AfXdpTxConfig) -> Self {
+        self.udp_af_xdp = Some(config);
+        self
+    }
+
     pub fn build(self) -> Dataplane {
         let DataplaneBuilder {
             udp_up_bandwidth_mbps: up_bandwidth_mbps,
@@ -253,6 +262,7 @@ impl DataplaneBuilder {
             tcp_sockets,
             udp_multishot,
             udp_tx_workers,
+            udp_af_xdp,
         } = self;
 
         udp_pacing_config.validate();
@@ -332,6 +342,7 @@ impl DataplaneBuilder {
                                     buffer_size: udp_buffer_size,
                                     use_multishot: udp_multishot,
                                     workers: udp_tx_workers,
+                                    af_xdp: udp_af_xdp,
                                 },
                                 udp_bound_addrs_tx,
                                 metrics,
